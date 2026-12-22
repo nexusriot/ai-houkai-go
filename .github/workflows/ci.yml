@@ -38,3 +38,14 @@ jobs:
 
       - name: Test
         run: go test -race ./...
+
+  e2e:
+    name: E2E (Docker, hermetic)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Run end-to-end suite
+        run: make e2e

@@ -754,6 +754,7 @@ make release       # cross-compile for linux/{amd64,arm64} + darwin/{amd64,arm64
 make deb           # Debian/Ubuntu .deb for both Linux arches
 make macos         # macOS .tar.gz for Apple Silicon + Intel
 make test          # go test ./...
+make e2e           # hermetic end-to-end suite: real binaries in Docker, no network (needs Docker)
 make vet           # go vet ./...
 ```
 

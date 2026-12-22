@@ -1,0 +1,9 @@
+.git
+.github
+.serena
+.idea
+.vscode
+.ai_houkai
+bin
+dist
+*.deb

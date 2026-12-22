@@ -1,12 +1,13 @@
 VERSION  ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 BIN_DIR  := bin
 DIST_DIR := dist
+E2E_IMAGE ?= ai-houkai-e2e
 
 LDFLAGS  := -s -w \
 	-X github.com/nexusriot/ai-houkai/internal/version.Version=$(VERSION) \
 	-X github.com/nexusriot/ai-houkai/internal/version.BuildTime=$(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 
-.PHONY: build release deb deb-amd64 deb-arm64 macos macos-arm64 macos-amd64 test vet clean install install-user help
+.PHONY: build release deb deb-amd64 deb-arm64 macos macos-arm64 macos-amd64 test e2e vet clean install install-user help
 
 ## build: compile for the current host
 build:
@@ -45,6 +46,14 @@ macos-amd64:
 ## test: run all tests
 test:
 	go test ./...
+
+## e2e: run the hermetic end-to-end suite against the real binaries in Docker
+##      (no network, read-only root, unprivileged user — see e2e/Dockerfile)
+e2e:
+	docker build -f e2e/Dockerfile -t $(E2E_IMAGE) .
+	docker run --rm --network none --read-only --tmpfs /tmp \
+		--cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
+		$(E2E_IMAGE) -test.v $(E2E_ARGS)
 
 ## vet: run go vet
 vet:
