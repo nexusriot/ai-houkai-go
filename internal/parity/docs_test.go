@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-// TestDesignTestInventoryIsCurrent holds go/DESIGN.md's "N test files / M test
+// TestDesignTestInventoryIsCurrent holds DESIGN.md's "N test files / M test
 // functions across P packages" line to what is actually on disk.
 //
 // It is here rather than in a package of its own because this is the same job
@@ -29,7 +29,7 @@ func TestDesignTestInventoryIsCurrent(t *testing.T) {
 		`(\d+) test files / (\d+) test functions across (\d+) packages`)
 	m := claim.FindStringSubmatch(string(design))
 	if m == nil {
-		t.Fatal("go/DESIGN.md no longer states its test inventory " +
+		t.Fatal("DESIGN.md no longer states its test inventory " +
 			`("N test files / M test functions across P packages")`)
 	}
 
@@ -62,7 +62,7 @@ func TestDesignTestInventoryIsCurrent(t *testing.T) {
 		{"packages", m[3], len(pkgs)},
 	} {
 		if n, _ := strconv.Atoi(want.stated); n != want.actual {
-			t.Errorf("go/DESIGN.md claims %s %s, actual %d — update the "+
+			t.Errorf("DESIGN.md claims %s %s, actual %d — update the "+
 				"\"Testing strategy\" line", want.stated, want.label, want.actual)
 		}
 	}
@@ -72,15 +72,9 @@ func TestDesignTestInventoryIsCurrent(t *testing.T) {
 // "41 MCP tools", "41 HTTP routes" — to the lists in parity.json.
 //
 // parity.json already guards the surface itself, but nothing guarded the
-// numbers *written about* it, and go/README.md had said 22 tools in three
+// numbers *written about* it, and README.md had said 22 tools in three
 // places through the growth to 41. A reader following the README to decide
 // whether a tool exists was being told something false.
-//
-// It lives on this side of the repo because that is the rule parity.json
-// states for itself: each port asserts against the manifest in its OWN suite,
-// "so neither CI job needs the other toolchain". The Python suite checking
-// go/*.md broke that — and broke concretely, since the hermetic Python image
-// excludes the whole Go tree.
 func TestDocumentedSurfaceSizesMatchParity(t *testing.T) {
 	m := loadManifest(t)
 	// Any "<N> tools" / "<N> MCP tools" claim, however it is punctuated:
@@ -93,14 +87,14 @@ func TestDocumentedSurfaceSizesMatchParity(t *testing.T) {
 		path := filepath.Join("..", "..", name)
 		raw, err := os.ReadFile(path)
 		if err != nil {
-			t.Fatalf("read go/%s: %v", name, err)
+			t.Fatalf("read %s: %v", name, err)
 		}
 		text := string(raw)
 
 		want := strconv.Itoa(len(m.MCPTools))
 		for _, hit := range toolClaim.FindAllStringSubmatch(text, -1) {
 			if hit[1] != want {
-				t.Errorf("go/%s quotes %q tools; parity.json lists %s",
+				t.Errorf("%s quotes %q tools; parity.json lists %s",
 					name, hit[1], want)
 			}
 		}
@@ -112,7 +106,7 @@ func TestDocumentedSurfaceSizesMatchParity(t *testing.T) {
 				got = hit[2]
 			}
 			if got != want {
-				t.Errorf("go/%s quotes %q HTTP routes; parity.json lists %s",
+				t.Errorf("%s quotes %q HTTP routes; parity.json lists %s",
 					name, got, want)
 			}
 		}

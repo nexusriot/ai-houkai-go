@@ -1,11 +1,9 @@
-// Package parity asserts the Go remote surface against the repo-root
-// parity.json, the single source of truth shared with the Python port
-// (tests/test_parity.py checks the same file).
+// Package parity asserts the remote surface against the repo-root
+// parity.json, the manifest of MCP tools, HTTP routes and recall knobs.
 //
-// Neither CI job needs the other toolchain: each port validates itself against
-// the manifest, so a tool or route added to only one side fails that side's
-// build. This is the guard for the class of drift that let the Python MCP
-// recall fall five ranking knobs behind the Go one unnoticed.
+// A tool or route added without updating the manifest fails the build. This
+// is the guard for the class of drift that once let an MCP recall fall five
+// ranking knobs behind the HTTP one unnoticed.
 //
 // It lives in its own package because it imports both the MCP and HTTP servers
 // and belongs to neither.
@@ -37,8 +35,8 @@ type manifest struct {
 
 func loadManifest(t *testing.T) manifest {
 	t.Helper()
-	// go/internal/parity → repo root is three levels up.
-	path := filepath.Join("..", "..", "..", "parity.json")
+	// internal/parity → repo root is two levels up.
+	path := filepath.Join("..", "..", "parity.json")
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read %s: %v", path, err)

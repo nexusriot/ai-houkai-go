@@ -37,7 +37,7 @@ DESCRIPTION_LONG=" AI-Houkai gives LLM agents persistent, searchable memory that
   * ai-houkai-mcp   — MCP server (Claude Code / Claude Desktop integration)
   * houkai          — CLI for direct memory management"
 
-HOMEPAGE="https://github.com/nexusriot/AI-Houkai"
+HOMEPAGE="https://github.com/nexusriot/ai-houkai-go"
 
 # Debian arch names differ from Go arch names.
 declare -A GOARCH_TO_DEB=(

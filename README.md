@@ -1,8 +1,9 @@
 # AI-Houkai (Go)
 
-Persistent long-term memory for AI agents — a Go port of the Python
-[ai-houkai](../README.md) project. Static binaries, zero Python runtime,
-embeddable on a fresh Debian/Ubuntu box with a single `.deb`.
+Persistent long-term memory for AI agents, written in Go. It began as a port
+of the Python [AI-Houkai](https://github.com/nexusriot/AI-Houkai) project and
+keeps its data model and remote surface. Static binaries, no runtime to
+install, deployable on a fresh Debian/Ubuntu box with a single `.deb`.
 
 | Binary            | Purpose                                                |
 | ----------------- | ------------------------------------------------------ |
@@ -16,14 +17,14 @@ available as the `houkai serve` subcommand.
 
 ---
 
-## Why a Go fork?
+## Why Go?
 
-The Python version (`ai_houkai/`) is the reference implementation. The Go fork
-exists to:
+The Python [AI-Houkai](https://github.com/nexusriot/AI-Houkai) is the original
+implementation. This one exists to:
 
 - **Ship a single static binary.** No `pip`, no venv, no ChromaDB native
   install — just `apt install ./ai-houkai_*.deb` and you're done.
-- **Reduce footprint.** ~8 MB per binary vs. ~hundreds of MB of Python +
+- **Reduce footprint.** ~9–10 MB per binary vs. ~hundreds of MB of Python +
   PyTorch dependencies pulled in by `sentence-transformers`.
 - **Run on small boxes.** Targets amd64 and arm64 (Raspberry Pi, uConsole,
   cheap VPS) without compiler toolchains.
@@ -60,7 +61,8 @@ cd ai-houkai_*_darwin_arm64
 sudo install -m 0755 bin/* /usr/local/bin/
 
 # if the tarball was downloaded via a browser, strip Gatekeeper quarantine:
-xattr -d com.apple.quarantine /usr/local/bin/ai-houkai-mcp /usr/local/bin/houkai
+xattr -d com.apple.quarantine /usr/local/bin/ai-houkai-mcp \
+    /usr/local/bin/ai-houkai-serve /usr/local/bin/houkai
 
 # embedding model + register with Claude Code
 brew install ollama && ollama pull all-minilm
@@ -75,7 +77,7 @@ formula authoring.
 ### Install (any platform)
 
 ```bash
-make build           # produces ./bin/{ai-houkai-mcp,houkai}
+make build           # produces ./bin/{ai-houkai-mcp,ai-houkai-serve,houkai}  (Go 1.25+)
 make install-user    # → ~/.local/bin
 ```
 
@@ -120,14 +122,16 @@ Notes:
   `ai-houkai-mcp` isn't on the default `PATH` (e.g. you installed via
   `make install-user` to `~/.local/bin`), use an absolute path:
   `"command": "/home/YOU/.local/bin/ai-houkai-mcp"`.
-- `AI_HOUKAI_PATH` points at the data directory (the store lives under
-  `<path>/.chroma`). `AI_HOUKAI_COLLECTION` is the chromem-go collection
+- `AI_HOUKAI_PATH` is the store directory itself (built-in default
+  `~/.ai_houkai/.chroma`). The journal, backups and maintenance state are
+  written beside it, in its parent directory. `AI_HOUKAI_COLLECTION` is the chromem-go collection
   name — keep `ai_houkai` unless you want multiple isolated stores.
 - For per-project memory, put the same block in `./.claude/settings.json`
   inside the project root with a project-local `AI_HOUKAI_PATH` (e.g.
   `"$PWD/.ai_houkai"` resolved to absolute) and a distinct collection.
 - Extra env vars (`AI_HOUKAI_EMBED_PROVIDER`, `AI_HOUKAI_OLLAMA_URL`,
-  `AI_HOUKAI_OLLAMA_MODEL`, `OPENAI_API_KEY`, `AI_HOUKAI_CONFIG`,
+  `AI_HOUKAI_OLLAMA_MODEL`, `AI_HOUKAI_DO_MODEL`, `OPENAI_API_KEY`,
+  `DIGITALOCEAN_TOKEN`, `AI_HOUKAI_CONFIG`,
   `AI_HOUKAI_AUTO_IMPORTANCE`, `AI_HOUKAI_SUMMARIZER`) can be
   added to the same `env` map if you want to override the resolved config
   per-MCP-instance. See [config resolution](#configuration) for the full
@@ -144,7 +148,7 @@ file, run `houkai install --print`.
 
 ## CLI overview
 
-`houkai --help` lists all subcommands. Most-used:
+`houkai --help` lists all subcommands:
 
 ```
 remember <text>        Store a new memory (--auto-importance to score heuristically)
@@ -167,18 +171,34 @@ reflect                Cluster episodics into semantic memories (--summarizer pr
 collections            List / create / delete / copy store namespaces
 export / import        Portable .ahkai round-trip (gzipped JSONL)
 info <file>            Inspect an .ahkai header without touching the store
-journal tail/show/undo Browse and reverse audit-journal entries
+journal tail/show/undo/undo-last
+                       Browse and reverse audit-journal entries
+history / versions     Journaled timeline / past text states of one memory
+state-at / get-at      Reconstruct the store, or one memory, at a past time
+merge                  Fold one memory into another
+path                   Shortest link path between two memories
+tags list/rename/merge/delete
+                       Curate tags across the collection
+trash put/list/restore/purge
+                       Soft-deleted memories (recoverable)
+maintenance tick/run/start/stop/status
+                       Scheduled decay + reflection + purge
+eval <goldset.jsonl>   Score retrieval quality against a gold set
+metrics                Runtime op counters and recall latency
+nuke                   Delete every memory in the collection (guarded)
 backup                 Snapshot the chromem-go directory
-stats                  Aggregate counters
+stats                  Aggregate counters (--health for a decay/link/recall report)
 doctor                 Diagnose store/embedder/config health (--json); non-zero exit on failure
 config                 Show resolved config + search order
 serve                  JSON HTTP/REST API over the store (optional bearer auth; /health + /ready probes)
 install                Register MCP server (claude-code | cursor | opencode)
+completion             Shell completion script
 ```
 
 All commands accept `--store`, `--collection`, and `--format auto|json|tsv`.
-Exception: `pack` controls its own output via `-f`/`--output text|json` and
-ignores the global `--format`.
+Exceptions: `pack` controls its own output via `-f`/`--output text|json` and
+ignores the global `--format`, and `graph` has its own
+`--format ascii|dot|json` (default `ascii`).
 
 ### Context packing
 
@@ -271,10 +291,10 @@ houkai remember "Vlad prefers tabs over spaces in Go"
 
 # tagged + higher importance
 houkai remember "deploy script lives at ops/deploy.sh" \
-    -t devops -t infra -i 0.8 --type procedural
+    -g devops -g infra -i 0.8 --type procedural
 
 # from stdin (so you can pipe long content)
-git log -1 --format=%B | houkai remember -t commit --source git
+git log -1 --format=%B | houkai remember -g commit --source git
 
 # with provenance
 houkai remember "user said the spinner blocks the UI" \
@@ -331,8 +351,8 @@ houkai edit a1b2c3d4
 # add/remove tags without re-embedding
 houkai tag a1b2c3d4 --add backend,critical --remove draft
 
-# nudge importance
-houkai bump a1b2c3d4 0.9
+# set importance (=0.9 absolute, +0.2 / -0.1 relative)
+houkai bump a1b2c3d4 =0.9
 ```
 
 ### The knowledge graph
@@ -348,7 +368,7 @@ houkai neighbors a1b2c3d4 --depth 2 --direction out
 houkai neighbors a1b2c3d4 --rel derived_from
 
 # dump the subgraph as JSON for visualisation
-houkai graph a1b2c3d4 e5f6g7h8 --depth 2 > graph.json
+houkai graph a1b2c3d4 e5f6g7h8 --depth 2 --format json > graph.json
 
 # remove a specific link (or all links if --rel omitted)
 houkai unlink a1b2c3d4 e5f6g7h8 --rel related
@@ -395,11 +415,12 @@ houkai reflect
 # create the summaries for real
 houkai reflect --apply
 
-# create summaries AND delete the source episodics
-houkai reflect --apply --consolidate
+# create summaries AND retire the source episodics
+#   soft = supersede + link them, hard = delete them
+houkai reflect --apply --consolidate hard
 
 # tighter clustering
-houkai reflect --threshold 0.85 --min-cluster 3 --apply
+houkai reflect --threshold 0.85 --min-cluster-size 3 --apply
 ```
 
 ### Backup, export, import
@@ -412,7 +433,8 @@ re-running the model. Format is wire-compatible with the Python version.
 ```bash
 # binary snapshot of the chromem-go directory
 houkai backup
-# → ~/.ai_houkai/backups/20260524T120415/
+# → <parent of the store>/backups/20260524T120415/
+#   (~/.ai_houkai/backups/ with the default store path)
 
 # everything (memories + vectors) → portable archive
 houkai export dump.ahkai
@@ -439,13 +461,13 @@ houkai import dump.ahkai --dry-run
 
 ### Audit journal
 
-Every mutation (`remember`, `forget`, `supersede`, `restore`, `link`,
-`unlink`, `import`, `export`, `undo`) is appended to an append-only JSONL
+Every mutation (`remember`, `forget`, `edit`, `supersede`, `restore`, `link`,
+`unlink`, `import`, `export`, `undo`, `nuke`) is appended to an append-only JSONL
 file next to the store (`journal.log`, rotated and gzipped at 64 MB, 90-day
 retention by default). There is no `reflect`/`decay` op — reflection and
 decay surface as ordinary `remember`/`forget`/`link` entries attributed to
 their actor. Entries carry the actor (`cli` / `mcp` / `http` / `reflection` /
-`decay` / `import` / `lib`) plus `before`/`after` snapshots where applicable.
+`decay` / `curation` / `trash` / `purge` / `import` / `lib`) plus `before`/`after` snapshots where applicable.
 The `http` actor is set by the serve commands; `restore` is an op, not an
 actor.
 
@@ -466,7 +488,7 @@ houkai journal tail --all          # include rotated archives
 houkai journal show 1748284800.123456
 
 # reverse a single operation
-#   undoable ops: remember | forget | supersede | restore | link | unlink
+#   undoable ops: remember | forget | edit | supersede | restore | link | unlink
 #   the timestamp selects the closest entry; undoing a supersede is refused
 #   if the memory was superseded again since
 houkai journal undo 1748284800.123456 --yes
@@ -512,7 +534,18 @@ Endpoints (all JSON in / JSON out):
 | `GET\|POST /recall`                                    | search — supports `source`, `since`, `until`     |
 | `POST /recall_pack`                                    | token-budgeted context block                     |
 | `POST /links` · `POST /unlink`                         | manage the link graph                            |
-| `POST /supersede` · `POST /conflicts`                  | curation                                         |
+| `POST /supersede` · `POST /restore` · `POST /conflicts` · `POST /merge` | curation                        |
+| `POST /auto_context`                                   | context block from a task description            |
+| `POST /subgraph` · `POST /find_path`                   | graph traversal                                  |
+| `GET /memories/{id}/history` · `/at` · `/versions`     | journaled timeline, point-in-time, text versions |
+| `GET /state_at` · `GET /journal` · `POST /undo`        | point-in-time store, journal tail, undo          |
+| `GET /tags` · `POST /tags/rename` · `POST /tags/merge` · `DELETE /tags/{tag}` | tag curation              |
+| `GET\|POST /trash` · `POST /trash/restore` · `POST /trash/purge` | recoverable deletes                   |
+| `POST /purge_expired` · `POST /nuke`                   | TTL purge; guarded wipe of the collection        |
+| `POST /export` · `POST /import`                        | `.ahkai` archives at server-side paths           |
+| `GET /metrics`                                         | runtime counters and recall latency              |
+
+[`parity.json`](parity.json) holds the exact list of routes.
 
 ```bash
 curl -s localhost:8077/health
@@ -522,8 +555,8 @@ curl -s localhost:8077/recall_pack -d '{"query":"deploy","token_budget":500}'
 ```
 
 **Auth:** pass `--token <secret>` (or set `AI_HOUKAI_HTTP_TOKEN`) and every
-request must carry `Authorization: Bearer <secret>`; `/health` stays open for
-liveness probes. The server binds `127.0.0.1` by default — set `--host 0.0.0.0`
+request must carry `Authorization: Bearer <secret>`; `/health` and `/ready`
+stay open for probes. The server binds `127.0.0.1` by default — set `--host 0.0.0.0`
 (or `AI_HOUKAI_HTTP_HOST`) only behind a trusted network or reverse proxy.
 Request bodies are capped at 4 MiB, and any handler error is rendered as a JSON
 `{"error": …}` envelope so a single bad request never takes the server down.
@@ -588,7 +621,7 @@ fresh stores or after a re-embed via `export` → wipe → `import`.)
 ```bash
 # top 3 memories about "auth" as a bash array
 mapfile -t hits < <(houkai --format tsv recall auth -k 3 | cut -f1)
-for id in "${hits[@]}"; do houkai bump "$id" 0.9; done
+for id in "${hits[@]}"; do houkai bump "$id" =0.9; done
 
 # every memory tagged 'todo', oldest first
 houkai --format json list --tag todo --limit 1000 \
@@ -680,6 +713,7 @@ Run `houkai config` to see what was actually resolved.
 ```
 cmd/
   ai-houkai-mcp/    MCP server entry point (stdio)
+  ai-houkai-serve/  HTTP/REST API server entry point
   houkai/           CLI entry point
 internal/
   memory/           MemoryStore, hybrid scoring, BM25, conflicts, links,
@@ -692,11 +726,19 @@ internal/
   ingest/           Deterministic chunking for bulk ingestion
   tui/              Bubble Tea memory browser (navigator + view-models)
   mcpserver/        41 MCP tool definitions
+  httpserver/       JSON HTTP/REST API (41 HTTP routes)
+  eval/             retrieval-quality metrics for `houkai eval` / `eval_recall`
   cli/              cobra commands, config resolver, output formatting
   installer/        config patchers for Claude Code, Cursor, OpenCode
+  timeparse/        lenient epoch / ISO / relative-span parsing
+  parity/           tests asserting the surface and the docs against parity.json
   version/          ldflags-injected build info
-scripts/            build.sh, build-deb.sh
-packaging/          conffile defaults, systemd unit, postinst hints
+scripts/            build.sh, build-deb.sh, build-macos.sh
+                    (build-deb.sh generates the systemd unit and postinst)
+packaging/          conffile defaults (etc/ai-houkai/config.toml)
+parity.json         manifest of MCP tools, HTTP routes and recall knobs
+Makefile            build / install / package targets
+DESIGN.md           internals
 ```
 
 Source files are kept small and unit-testable; see [DESIGN.md](DESIGN.md) for
@@ -721,55 +763,56 @@ Per-arch shortcuts: `make deb-amd64`, `make deb-arm64`, `make macos-arm64`,
 Version is derived from `git describe --tags --always --dirty` and injected at
 link time. Override with `VERSION=1.2.3 make build`. A `go build` without
 `-ldflags` falls back to the in-source default in
-[`internal/version/version.go`](internal/version/version.go) (currently
-`0.7.0`).
+[`internal/version/version.go`](internal/version/version.go).
 
 ---
 
-## Compatibility with the Python version
+## Compatibility with the Python project
 
 The on-disk store is **not** binary-compatible: the Python version uses a
 ChromaDB SQLite store, the Go version uses
 [`chromem-go`](https://github.com/philippgille/chromem-go)'s persistent format.
 Use `houkai export` / `import` to migrate between them — the `.ahkai` format
-(gzipped JSONL with a header line) is identical on both sides.
+(gzipped JSONL with a header line) is the same in both projects. Vectors are
+not portable between different embedding models, so import with
+`--regenerate-vectors`.
 
-The Go port exposes **41 MCP tools and 41 HTTP routes**, identical to the
-Python reference port. Parity is asserted rather than claimed: the repo-root
-[`parity.json`](../parity.json) is the single source of truth, and
-[`internal/parity`](internal/parity) checks this port's `tools/list` output,
-route table and recall knobs against it — so a tool added on only one side fails
-this build. `tools/list` on a running server is the authoritative inventory.
+This project exposes **41 MCP tools and 41 HTTP routes**.
+[`parity.json`](parity.json) is the surface manifest, and
+[`internal/parity`](internal/parity) checks the `tools/list` output, the
+route table and the recall knobs against it, so a tool or route added without
+updating the manifest fails the build. The manifest was copied from the Python
+project when the two repositories were separated and matches its surface as
+of that copy; nothing synchronises the two files automatically.
+`tools/list` on a running server is the authoritative inventory.
 
 Included in that surface: the full advanced-retrieval knob set on
 `recall`/`recall_pack` (`fusion=rrf`, diversity/MMR, `dedup_threshold`,
-`min_cosine`, `graph`, `touch`, `explain`, `header`, and the flat `expand_*`
+`min_cosine`, `graph`, `lexical_index=pool|corpus`, `touch`, `explain`,
+`header`, and the flat `expand_*`
 graph-walk parameters), the curation set (`merge`, `versions`, tag
 rename/merge/delete, `find_path`), `trash`/`trash_list`/`trash_restore`/
 `trash_purge`, `subgraph`, `undo`, guarded `nuke`, `ready`, and the read-only
-`eval_recall` harness (`internal/eval`, metric-for-metric with Python and
-reading the same JSONL gold-set format).
+`eval_recall` harness (`internal/eval`, reading a JSONL gold set).
 
-`lexical_index` is the one recall knob not yet ported: Python backs
-`"corpus"` with Chroma's `where_document` filter, and chromem-go has no
-equivalent document-content predicate. Everything else in the manifest is
-matched on both sides.
+Two ranking features are exposed as `graph` and `expand_rerank` on
+`recall`/`recall_pack` (MCP and HTTP) and on `houkai eval`:
+**graph-proximity fusion** (`HybridWeights.Graph`, a PPR-lite spread over
+intra-pool links; `0` = no-op) and **gated graph expansion**
+(`ExpandSpec.Rerank`, merges expanded neighbours into the candidate pool
+before dedup/MMR/top-k instead of appending after). When calling the library
+directly, pass explicit core weights alongside `Graph` — a lone
+`HybridWeights{Graph: …}` zeroes cosine/lexical/recency/importance and is
+rejected by `Recall`'s weight-sum guard.
 
-Two ranking features from the latest cycle live at the **library level** in both
-ports — not (yet) on the MCP/CLI/HTTP surface: **graph-proximity fusion**
-(`HybridWeights.Graph`, a PPR-lite spread over intra-pool links; `0` = no-op) and
-**gated graph expansion** (`ExpandSpec.Rerank`, merges expanded neighbours into
-the candidate pool before dedup/MMR/top-k instead of appending after). In Go,
-pass explicit core weights alongside `Graph` — a lone `HybridWeights{Graph: …}`
-zeroes cosine/lexical/recency/importance and is rejected by `Recall`'s
-weight-sum guard. Diagnostics (`houkai doctor` + the auth-exempt `GET /ready`
-probe) are also at parity.
+Behavioural notes:
 
-Behavioural parity notes (all matching Python):
-
-- The default memory type is **`semantic`** everywhere — the store, MCP
-  `remember`, HTTP `POST /memories`, and the CLI's `default_type` config
-  default. Rows persisted without a type also read back as `semantic`.
+- The built-in default memory type is **`semantic`** — the store, MCP
+  `remember`, HTTP `POST /memories`, and the CLI's `default_type`. Rows
+  persisted without a type also read back as `semantic`. Two exceptions: the
+  packaged `/etc/ai-houkai/config.toml` sets `default_type = "episodic"`, so
+  a `.deb` install defaults to episodic until that line is changed, and
+  `houkai ingest` defaults `--type` to `episodic`.
 - Enum-ish inputs (`type`, `rel`, `mode`, `fusion`, `on_conflict`,
   `direction`, import policy) are validated against closed vocabularies;
   polarity must be -1/0/+1 and tags must not contain commas. Bad values are
@@ -783,12 +826,11 @@ Behavioural parity notes (all matching Python):
   tracking, re-embeds on text changes, and is journaled so `journal undo`
   can reverse it.
 
-The audit journal is enabled by default in both ports and uses the same
-JSONL line format, so a journal written by one binary can be read by the
-other.
+The audit journal is enabled by default and is plain JSONL, one entry per
+line.
 
 ---
 
 ## License
 
-MIT. See [LICENSE](../LICENSE) at the repo root.
+MIT. See [LICENSE](LICENSE).

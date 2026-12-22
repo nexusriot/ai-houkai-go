@@ -1,0 +1,7 @@
+bin/
+dist/
+*.deb
+.ai_houkai/
+.idea/
+.vscode/
+.DS_Store

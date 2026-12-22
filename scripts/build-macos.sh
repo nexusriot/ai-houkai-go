@@ -91,7 +91,7 @@ Install:
          houkai install cursor     # Cursor
          houkai install opencode   # OpenCode
 
-Homepage: https://github.com/nexusriot/AI-Houkai
+Homepage: https://github.com/nexusriot/ai-houkai-go
 EOF
 
     deb_file="$DIST/${pkg_name}.tar.gz"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build ai-houkai-mcp and houkai for all target platforms.
+# Build ai-houkai-mcp, ai-houkai-serve and houkai for all target platforms.
 #
 # Usage:
 #   ./scripts/build.sh                 # all targets

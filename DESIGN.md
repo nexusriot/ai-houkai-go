@@ -1,14 +1,17 @@
 # AI-Houkai (Go) — Design
 
-This document describes the Go port's internals. For the user-facing overview
-see [README.md](README.md); for the original Python design see
-[`../docs/DESIGN.md`](../docs/DESIGN.md); for the porting rationale see
-[`../GO_PORT_DESIGN.md`](../GO_PORT_DESIGN.md).
+This document describes the internals of the Go implementation of AI-Houkai.
+For the user-facing overview see [README.md](README.md). The project began as
+a port of the Python
+[AI-Houkai](https://github.com/nexusriot/AI-Houkai) and keeps its data model
+and remote surface; the choices made along the way are recorded under
+[Design decisions](#design-decisions).
 
 ## Goals
 
 1. **Single static binary per command** — `ai-houkai-mcp`, `ai-houkai-serve`,
-   and `houkai`, ~8 MB each, no Python runtime, no native deps beyond glibc.
+   and `houkai`, ~9–10 MB each, built with `CGO_ENABLED=0`: no runtime and no
+   native dependencies, not even libc.
 2. **Same model as the Python version** — episodic/semantic/procedural/feedback
    memories, hybrid recall, decay-based pruning, reflection clusters, link
    graph, conflict detection. Tool names preserved so external MCP clients
@@ -28,7 +31,7 @@ cmd/houkai ──────────┘                      └─► vect
                                                                         │
                                                                         ├─► decay.Engine
                                                                         ├─► reflect.Engine   (+ summarizers)
-                                                                        ├─► maintenance.Daemon
+                                                                        ├─► maintenance.Tick  
                                                                         ├─► tui.Model        (Bubble Tea browser)
                                                                         ├─► mcpserver.New    (MCP tools)
                                                                         └─► httpserver.New   (JSON HTTP/REST API)
@@ -46,9 +49,10 @@ into `httpserver`.
 
 ### `internal/memory` — domain core
 
-- `Memory`: 14-field record (id, text, type, tags, importance, timestamps,
+- `Memory`: 19-field record (id, text, type, tags, importance, timestamps,
   access count, source, links, supersedence pointers, polarity, `expires_at`
-  TTL). Also exposes `ToDict()` / `MemoryFromDict()` for the journal and
+  TTL, `pinned`, `trust`, `content_hash`, and the `valid_from` /
+  `valid_until` validity window). Also exposes `ToDict()` / `MemoryFromDict()` for the journal and
   `.ahkai` payloads — these emit and consume Python's serialisation shape
   verbatim.
 - `MemoryStore`: the only stateful object. Backed by a `vector.Backend` plus
@@ -69,7 +73,7 @@ into `httpserver`.
   procedural/feedback type, −0.15 question, −0.10 under-20-chars), clamped
   to [0.05, 0.98]. Deterministic by design. Wired in via
   `StoreConfig.ImportanceFn`, which `Remember` consults when
-  `opts.Importance == 0`.
+  `opts.Importance` is nil (an explicit `0` is honoured).
 - `MetadataToMemory` / `MemoryToMetadata`: chromem-go only stores
   `map[string]string`, so every numeric / list / nested field is
   stringified at the boundary and parsed back on read. Links are stored as
@@ -81,11 +85,13 @@ into `httpserver`.
 ### `internal/memory` — audit journal
 
 `journal.go` defines `Journal` and `JournalEntry`. Every mutation on
-`MemoryStore` (`remember`, `forget`, `supersede`, `restore`, `link`,
-`unlink`, plus the higher-level `import` / `export` ops) is appended as one
+`MemoryStore` (`remember`, `forget`, `edit`, `supersede`, `restore`, `link`,
+`unlink`, `nuke`, plus the higher-level `import` / `export` / `undo` ops) is appended as one
 JSON line to `journal.log` next to the store. Reflection and decay are *not*
 op markers — they run through ordinary `remember` / `forget` / `link` entries
-and are distinguished only by their `actor` tag (`reflection` / `decay`).
+and are distinguished only by their `actor` tag (`reflection` / `decay`;
+curation, trash and TTL purge likewise write under `curation` / `trash` /
+`purge`).
 
 Store-bound journals also carry a `Scope`: SHA-256 of the canonical absolute
 store path, a NUL separator, and collection name, matching Python. `Read`
@@ -101,8 +107,8 @@ for explicit recovery. Changing the store path changes its history scope.
   Rotation truncates the live file in place so any concurrent writer's fd
   stays valid. Archives older than `KeepDays` (90) are pruned on the next
   rotation check.
-- **Actor tagging.** Entries are written under a thread-local `actor`
-  string. `MemoryStore.AsActor(name)` swaps the actor and returns a
+- **Actor tagging.** Entries are written under a store-level `actor`
+  field (not goroutine-local). `MemoryStore.AsActor(name)` swaps the actor and returns a
   closure that restores the previous value — call sites use it via
   `defer store.AsActor("reflection")()`. `reflect` and `decay` set this
   through an optional `actorScoped` interface assertion on the store, so
@@ -112,7 +118,8 @@ for explicit recovery. Changing the store path changes its history scope.
   not consistency.
 
 `store.Undo(entry)` reverses one entry where the semantics are well-defined
-— `remember` ↔ `forget`, `supersede` ↔ `restore`, `link` ↔ `unlink`.
+— `remember` ↔ `forget`, `supersede` ↔ `restore`, `link` ↔ `unlink`, and
+`edit` (restored from its `before` snapshot).
 `reflect` / `decay` / `import` / `export` / `undo` themselves are not
 undoable; the function returns `(false, nil)` for those. Undoing a
 `supersede` is refused when the memory has since been superseded by a
@@ -164,15 +171,20 @@ without instantiating a store.
   query (no global term-frequency index) — fine for the small pool sizes
   involved.
 - `hybrid.go`: linear combination `Cosine·0.55 + Lexical·0.20 + Recency·0.15 +
-  Importance·0.10` (`DefaultWeights`). Recency is `exp(-λ · age_days)`.
+  Importance·0.10` (`DefaultWeights`, which also carries
+  `PolarityWeight: 0.05` and `RecencyBasis: "created"`). Recency is
+  `exp(-λ · age_days)`.
 - `conflict.go`: candidate B conflicts with A iff (same type) ∧ (cosine ≥
-  threshold) ∧ (tags overlap). Within that filter, kind is `contradiction`
-  when negation parity differs, else `duplicate`. Negation parity is a crude
+  threshold) ∧ (tags overlap); expired rows are skipped. Within that filter,
+  kind is `contradiction` when polarity differs or, failing that, when
+  negation parity differs (or a custom classifier says so), else `duplicate`. Negation parity is a crude
   but effective bag-of-negation-words count mod 2.
 
 ### `internal/vector` — storage backend
 
-`Backend` is an 8-method interface. The only implementation is
+`Backend` is a 10-method interface (`Add`, `Query`, `Get`, `All`,
+`SearchDocuments`, `SearchMetadata`, `UpdateMetadata`, `Delete`, `Count`,
+`Close`). The only implementation is
 `ChromemBackend` over [`philippgille/chromem-go`](https://github.com/philippgille/chromem-go),
 configured with a no-op embedding function — the caller is expected to supply
 pre-computed vectors. Two quirks worth knowing:
@@ -214,8 +226,9 @@ its calls. On non-Unix platforms only the in-process mutex applies.
   preserved as `trash.jsonl.gz.corrupt-<ns>` (the rewrite is refused if that
   fails). Trash appends and rewrites fsync before close/rename.
 
-Swapping backends (sqlite-vec, qdrant, etc.) means implementing the 8 methods
-and changing one constructor call in `cmd/*/main.go`.
+Swapping backends (sqlite-vec, qdrant, etc.) means implementing the 10
+methods and changing the constructor calls in `cmd/*/main.go` and
+`internal/cli/root.go`.
 
 Beyond the interface, `ChromemBackend` exposes collection-management
 extras consumed by `houkai collections` (the CLI type-asserts to the
@@ -253,9 +266,11 @@ access_count)`. With the default `FrequencyWeight = 0` the factor is exactly
 `1.0` (recency-only behaviour); raising it makes frequently-recalled memories
 age out more slowly than untouched ones of equal importance and age — the score
 can then exceed `importance`, and `MinScore` is compared against the reinforced
-value. Memories below `MinScore` are deleted (`Prune`), unless their type is in
-`ProtectTypes` (default `[procedural]`). The engine takes a narrow `Storable`
-interface (`ListRecent` + `Forget`) so it's trivially testable. Exposed via
+value. Memories below `MinScore` are pruned (`Prune`), unless they are pinned or
+their type is in `ProtectTypes` (default `[procedural]`). Pruned rows go to
+the trash when the store supports it (retained for `trash_ttl_days`) and are
+hard-deleted only as a fallback. The engine takes a narrow `Storable`
+interface (`ListRecentPage` + `Forget`) so it's trivially testable. Exposed via
 `houkai prune --frequency-weight`, the `maintenance_tick` MCP tool, and
 `maintenance.Config`.
 
@@ -266,8 +281,9 @@ seed (highest importance first), absorb every other unassigned episodic with
 `cosine(seed, other) ≥ threshold` (default 0.75). Clusters of size
 ≥ `MinClusterSize` (default 2) are summarised by `Summarizer` (the default
 just concatenates with `|` separators and truncates at 512 chars). Each new
-semantic memory is linked back to its sources via `derived_from`; with
-`consolidate=true` the sources are deleted.
+semantic memory is linked back to its sources via `derived_from`;
+`consolidate` is `none` (default), `soft` (sources are superseded and linked)
+or `hard` (sources are deleted).
 
 LLM summarizers live in `summarizers.go`:
 `BuildSummarizer("provider:model", fallback)` returns a `Summarizer` for
@@ -330,14 +346,18 @@ drives it via `houkai maintenance` (`tick`/`run`/`start`/`stop`/`status`) and
 
 ### `internal/mcpserver` — MCP surface
 
-Wraps `mark3labs/mcp-go`. Twenty-two tools:
+Wraps `mark3labs/mcp-go`. 41 tools:
 
 ```
-remember        recall          recall_pack     auto_context    forget
-purge_expired   edit            list_recent     stats           metrics
-history         state_at        get_at          link            unlink
-neighbors       find_conflicts  supersede       maintenance_tick
-journal_tail    export          import
+remember        remember_many   recall          recall_pack     auto_context
+get             edit            forget          list_recent     stats
+metrics         ready           history         state_at        get_at
+versions        link            unlink          neighbors       subgraph
+find_path       find_conflicts  supersede       restore         merge
+list_tags       rename_tag      merge_tags      delete_tag      trash
+trash_list      trash_restore   trash_purge     purge_expired   undo
+nuke            journal_tail    maintenance_tick                eval_recall
+export          import
 ```
 
 Every handler converts inputs via `req.GetString/GetFloat/...`, calls the
@@ -345,9 +365,9 @@ corresponding `MemoryStore` method, and returns a JSON text result via
 `jsonText`. `ConflictError` is unwrapped so callers see
 `{stored: false, conflicts: [...]}` rather than an opaque error.
 
-These 41 tools mirror the Python tool names so existing MCP clients keep
-working, and the surface is at full parity — now *asserted* against the
-repo-root `parity.json` by `internal/parity` rather than maintained by hand:
+These 41 tools keep the tool names of the Python AI-Houkai, so MCP clients
+written against either keep working. The list is *asserted* against
+`parity.json` by `internal/parity` rather than maintained by hand. It covers
 the `auto_context` tool, the
 advanced `recall` / `recall_pack` parameters (`fusion=rrf`, diversity/MMR,
 `dedup_threshold`, `min_cosine`, `touch`, `explain`, `recall_pack`
@@ -387,7 +407,7 @@ registers routes on a `http.ServeMux` using Go 1.22+ method+path patterns
 `func(*http.Request) (status int, payload any, error)`; the `wrap` adapter
 renders an `*httpError` with its status and any other error as a `500`, so a
 single bad request never takes the server down. A middleware layer adds optional
-bearer-token auth (every route except `/health`, compared with
+bearer-token auth (every route except `/health` and `/ready`, compared with
 `crypto/subtle.ConstantTimeCompare`), `panic`→`500` recovery, and a
 buffering `captureWriter` that re-renders ServeMux's plain-text `404`/`405`
 pages as the same `{"error": …}` JSON envelope. Bodies are capped at 4 MiB
@@ -412,10 +432,11 @@ CLI-selected store, sets actor `"http"`) and the env-configured
 
 ### `internal/cli` — CLI front-end
 
-`cobra` root + subcommands (~35 leaves including the `journal {tail,show,undo}`,
-`collections {list,create,delete,copy}`, and
-`install {claude-code,cursor,opencode}` groups, plus `pack`, `ingest`, and
-`tui`). The root's `PersistentPreRunE` is where the real work happens: it
+`cobra` root + subcommands (about 60 leaves: 38 plain commands plus the
+`journal {tail,show,undo,undo-last}`, `collections {list,create,delete,copy}`,
+`install {claude-code,cursor,opencode}`,
+`maintenance {tick,run,start,stop,status}`, `tags {list,rename,merge,delete}`
+and `trash {put,list,restore,purge}` groups). The root's `PersistentPreRunE` is where the real work happens: it
 resolves config, instantiates the embedder + backend + store (with
 `Actor="cli"`, a qualified `EmbeddingModel` like
 `openai:text-embedding-3-small` for the export header, and `ImportanceFn`
@@ -473,7 +494,8 @@ custom `toml.Unmarshaler` (`ImportanceDefault{Value, Auto}`); `"auto"`
 switches the store to the heuristic scorer. `summarizer` holds the
 reflection summarizer spec (env override: `AI_HOUKAI_SUMMARIZER`). Note the
 `summarizer` key is flat here, unlike Python's `[maintenance.reflect].summarizer`
-table. There is a `[maintenance]` section (`interval_secs`, `reflect`,
+table. There is a `[maintenance]` section (`interval_secs`, `decay_every_secs`,
+`reflect_every_secs`, `purge_every_secs`, `trash_ttl_days`, `reflect`,
 `consolidate`, `state_path`/`pid_path`/`log_path`) with a `[maintenance.decay]`
 sub-table (`decay_rate`, `min_score`, `protect_types`, `frequency_weight`) that
 `houkai prune`, `stats --health`, and the `maintenance` command group read.
@@ -493,8 +515,8 @@ identical settings and stamp the same embedding-model label into archives.
   upgrades preserve user edits)
 - systemd unit → `/lib/systemd/system/ai-houkai-mcp.service` (not enabled by
   default; for users who want a background MCP daemon)
-- `postinst` hint that prompts the user to `ollama pull all-minilm` or to
-  switch to OpenAI
+- `postinst` runs `ollama pull all-minilm` when `ollama` is on `PATH`, and
+  otherwise prints a hint to install it or switch to OpenAI
 
 No declared `Depends:` — the binary is statically linked Go and Ollama is
 installed out-of-band (it isn't a Debian-archive package). See the `postinst`
@@ -555,11 +577,10 @@ internal/*/*_test.go` is the inventory:
   `common_test.go` over the shared block-merge / registration-check helpers
   the three now delegate to, and the one-guide check that keeps their
   instruction snippets from drifting apart again
-- `parity/parity_test.go` — the Go surface against `parity.json`; its
-  `docs_test.go` neighbour holds the line above to what is on disk (it had
-  drifted to a third of the real figures) and holds this port's prose counts
-  of tools and routes to the same manifest, since parity.json's contract is
-  that each port asserts against it in that port's own suite
+- `parity/parity_test.go` — the MCP and HTTP surface against `parity.json`;
+  its `docs_test.go` neighbour holds the line above to what is on disk (it
+  had drifted to a third of the real figures) and holds the prose counts of
+  tools and routes in `README.md` and `DESIGN.md` to the same manifest
 - `tui/data_test.go` — view-models and Navigator stack (no terminal needed)
 - `cli/install_test.go` — each client through the one shared `install` body:
   config key, block schema, `--settings` beating `--project`, idempotence,
@@ -567,6 +588,31 @@ internal/*/*_test.go` is the inventory:
 - `cli/config_test.go` — resolution-order precedence, `"auto"` importance,
   summarizer env override
 - `embed/openai_test.go` — request/response shapes
+
+## Design decisions
+
+The implementation started from a feasibility study of porting the Python
+AI-Houkai. Everything except two pieces is plain logic that translates
+directly (decay, reflection, BM25, hybrid scoring, conflict detection,
+linking, installers). The two that do not are the vector store and the
+embedding model, and the choices made for them shape the rest.
+
+| Decision | Chosen | Considered and rejected | Why |
+|---|---|---|---|
+| Vector store | `chromem-go`: pure Go, in-process, file-backed, exact cosine search | `sqlite-vec` (needs CGO); embedded Qdrant (Rust FFI); `bbolt` with a hand-written HNSW; an external vector server | At the working scale of an agent memory (hundreds to low thousands of entries) exact search is sub-millisecond, and nothing else keeps the binary static. The store sits behind `vector.Backend`, so it can be swapped without touching `internal/memory` |
+| Embeddings | HTTP only: Ollama (default), OpenAI, DigitalOcean Serverless Inference | ONNX Runtime with a MiniLM export (CGO plus a shared library); llama.cpp bindings (CGO); pure-Go transformer inference (no mature option) | A bundled model would have cost the single-static-binary goal. The price is that an embedding service must be reachable, and that vectors are not comparable with a store written by a different model |
+| MCP SDK | `mark3labs/mcp-go` | `modelcontextprotocol/go-sdk` | Maturity at the time of writing. Tool registration is confined to `internal/mcpserver`, so a later switch is local |
+| Migration from the Python store | The portable `.ahkai` export/import format, with `houkai import --regenerate-vectors` | A `houkai migrate --from-chroma` command reading ChromaDB's files directly | The archive format is simpler, works in both directions, and re-embedding is required anyway because the vector spaces differ |
+| Installers | `houkai install <client>` subcommands | A third `ai-houkai-install` binary | One fewer artifact to ship |
+| Packaging | Debian `.deb` (conffile and systemd unit) and macOS tarballs, built by `scripts/` | GoReleaser | No Windows builds are produced |
+| Remote transports | MCP over stdio, plus a separate JSON HTTP/REST API (`ai-houkai-serve` / `houkai serve`) | MCP over HTTP | The REST API covers non-MCP clients without changing the MCP transport |
+
+The remote surface is declared in [`parity.json`](parity.json): the MCP tool
+list, the HTTP routes and the recall knobs. `internal/parity` asserts the
+servers against it, so a tool or route added without updating the manifest
+fails the build. The same manifest format is used by the Python project,
+which is how the two stay wire-compatible while living in separate
+repositories; a surface change intended for both is made to both manifests.
 
 ## Non-goals
 
@@ -576,7 +622,8 @@ internal/*/*_test.go` is the inventory:
 - **No multi-user / multi-tenant store.** Single user per data directory.
   Use the `collection` knob to namespace within one user.
 - **No binary compatibility with the Python store.** Use the portable
-  `.ahkai` export/import bridge — same gzipped-JSONL format on both ports.
+  `.ahkai` export/import bridge — the same gzipped-JSONL format in both
+  projects.
 
 ## Known rough edges
 
@@ -602,9 +649,13 @@ internal/*/*_test.go` is the inventory:
 2. Add an `add<Name>` function in `internal/mcpserver/server.go` mirroring
    the existing tool wrappers.
 3. Register the call inside `New()`.
-4. Add a matching `houkai` subcommand in `internal/cli/commands.go` and wire
+4. Add the matching HTTP route in `internal/httpserver`.
+5. Add the tool and the route to `parity.json` (lists stay sorted);
+   `internal/parity` fails until they are there, and until the tool and route
+   counts quoted in `README.md` and this file agree.
+6. Add a matching `houkai` subcommand in `internal/cli/commands.go` and wire
    it into `root.go`.
 
-The split between CLI and MCP is deliberately minimal — they're two surfaces
-over the exact same store, and divergence (Python has it) is what we're
-trying to avoid here.
+The split between CLI, MCP and HTTP is deliberately minimal — they are
+surfaces over the exact same store, and divergence between them is what the
+manifest exists to prevent.
