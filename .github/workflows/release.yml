@@ -31,10 +31,27 @@ jobs:
       - name: Cross-compile
         run: make release
 
+      # scripts/build.sh writes dist/<os>_<arch>/<binary>. A release asset is
+      # named by its basename alone, so uploading those files directly would
+      # give twelve assets only three distinct names. One archive per platform
+      # keeps every name unique.
+      - name: Archive per platform
+        run: |
+          ver="${GITHUB_REF_NAME#v}"; ver="${ver//\//-}"
+          cd dist
+          for d in */; do
+            d="${d%/}"
+            tar -czf "ai-houkai_${ver}_${d}.tar.gz" -C "$d" .
+          done
+          sha256sum ai-houkai_*.tar.gz > SHA256SUMS
+          ls -l
+
       - uses: actions/upload-artifact@v4
         with:
           name: go-dist
-          path: dist/*
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
 
   publish:
     name: Attach to the GitHub release

@@ -9,8 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/nexusriot/ai-houkai/internal/ingest"
-	"github.com/nexusriot/ai-houkai/internal/memory"
+	"github.com/nexusriot/ai-houkai-go/internal/ingest"
+	"github.com/nexusriot/ai-houkai-go/internal/memory"
 	"github.com/spf13/cobra"
 )
 

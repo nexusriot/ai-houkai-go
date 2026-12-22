@@ -18,11 +18,11 @@ import (
 	"strconv"
 	"syscall"
 
-	"github.com/nexusriot/ai-houkai/internal/cli"
-	"github.com/nexusriot/ai-houkai/internal/embed"
-	"github.com/nexusriot/ai-houkai/internal/httpserver"
-	"github.com/nexusriot/ai-houkai/internal/memory"
-	"github.com/nexusriot/ai-houkai/internal/vector"
+	"github.com/nexusriot/ai-houkai-go/internal/cli"
+	"github.com/nexusriot/ai-houkai-go/internal/embed"
+	"github.com/nexusriot/ai-houkai-go/internal/httpserver"
+	"github.com/nexusriot/ai-houkai-go/internal/memory"
+	"github.com/nexusriot/ai-houkai-go/internal/vector"
 )
 
 func main() {

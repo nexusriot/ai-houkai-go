@@ -1,7 +1,7 @@
 package cli
 
 import (
-	"github.com/nexusriot/ai-houkai/internal/tui"
+	"github.com/nexusriot/ai-houkai-go/internal/tui"
 	"github.com/spf13/cobra"
 )
 

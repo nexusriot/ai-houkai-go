@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nexusriot/ai-houkai/internal/vector"
+	"github.com/nexusriot/ai-houkai-go/internal/vector"
 )
 
 // stubEmbedder deterministically hashes a text into a unit vector of fixed dim.

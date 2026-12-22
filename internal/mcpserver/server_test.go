@@ -9,9 +9,9 @@ import (
 	"testing"
 
 	"github.com/mark3labs/mcp-go/mcp"
-	"github.com/nexusriot/ai-houkai/internal/maintenance"
-	"github.com/nexusriot/ai-houkai/internal/memory"
-	"github.com/nexusriot/ai-houkai/internal/vector"
+	"github.com/nexusriot/ai-houkai-go/internal/maintenance"
+	"github.com/nexusriot/ai-houkai-go/internal/memory"
+	"github.com/nexusriot/ai-houkai-go/internal/vector"
 )
 
 // hashEmbedder deterministically hashes each text into a fixed-dim,

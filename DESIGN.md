@@ -457,8 +457,12 @@ Output goes through `output.go`:
 Three installers share the helpers in `common.go` (JSON load/merge/write,
 binary resolution, the client-agnostic `MemoryGuide` instruction text):
 
-- `ClaudeCodeInstaller` — merges an `mcpServers` entry into
-  `~/.claude/settings.json` (or `.claude/settings.json` with `--project`).
+- `ClaudeCodeInstaller` — merges an `mcpServers` entry into `~/.claude.json`
+  (or `./.mcp.json` with `--project`), the two files Claude Code reads MCP
+  servers from; it does not read them from `~/.claude/settings.json`. Because
+  `~/.claude.json` also holds Claude Code's own state, this installer refuses
+  to touch a file that does not parse. All installers write atomically (temp
+  file + rename) and keep numbers and file mode as they found them.
 - `CursorInstaller` — same `mcpServers` schema, but in `~/.cursor/mcp.json`
   (project: `.cursor/mcp.json`), default collection `cursor`. Also emits a
   `.cursor/rules/*.mdc` snippet (`CursorRuleSnippet`, `alwaysApply: true`).
@@ -550,7 +554,7 @@ install or Homebrew tap distribution:
 
 ## Testing strategy
 
-63 test files / 672 test functions across 15 packages, all offline
+63 test files / 676 test functions across 15 packages, all offline
 (`go test ./...` needs no network and no Ollama). The highlights below are a
 guide to where each concern is covered, not an inventory — `ls
 internal/*/*_test.go` is the inventory:

@@ -23,7 +23,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"github.com/nexusriot/ai-houkai/internal/memory"
+	"github.com/nexusriot/ai-houkai-go/internal/memory"
 )
 
 var (

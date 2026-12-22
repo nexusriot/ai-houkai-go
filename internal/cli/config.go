@@ -4,9 +4,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/BurntSushi/toml"
-	"github.com/nexusriot/ai-houkai/internal/maintenance"
+	"github.com/nexusriot/ai-houkai-go/internal/maintenance"
 )
 
 // ImportanceDefault is a default_importance config value: either a float or
@@ -223,7 +224,25 @@ func ResolveConfig(storePath, collection string) Config {
 		cfg.Collection = collection
 	}
 
+	// A leading "~/" reaches here unexpanded from an env var set in a JSON
+	// config or a systemd unit, and from the TOML file; no shell saw it. Left
+	// alone it creates a directory literally named "~" under the cwd.
+	cfg.StorePath = expandHome(cfg.StorePath)
+
 	return cfg
+}
+
+// expandHome resolves a leading "~/" (or a bare "~") against the user's home
+// directory, leaving the path unchanged when the home cannot be determined.
+func expandHome(path string) string {
+	if path != "~" && !strings.HasPrefix(path, "~/") {
+		return path
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return path
+	}
+	return filepath.Join(home, strings.TrimPrefix(path, "~"))
 }
 
 func editorCmd(cfg Config) string {

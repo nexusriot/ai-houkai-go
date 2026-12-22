@@ -24,7 +24,7 @@ COPY . .
 ARG VERSION=e2e-test
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    LDFLAGS="-s -w -X github.com/nexusriot/ai-houkai/internal/version.Version=${VERSION}" && \
+    LDFLAGS="-s -w -X github.com/nexusriot/ai-houkai-go/internal/version.Version=${VERSION}" && \
     go build -ldflags "$LDFLAGS" -o /out/bin/ ./cmd/... && \
     go test -c -tags e2e -o /out/e2e.test ./e2e
 

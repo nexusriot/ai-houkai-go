@@ -9,9 +9,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/nexusriot/ai-houkai/internal/maintenance"
-	"github.com/nexusriot/ai-houkai/internal/memory"
-	reflectpkg "github.com/nexusriot/ai-houkai/internal/reflect"
+	"github.com/nexusriot/ai-houkai-go/internal/maintenance"
+	"github.com/nexusriot/ai-houkai-go/internal/memory"
+	reflectpkg "github.com/nexusriot/ai-houkai-go/internal/reflect"
 	"github.com/spf13/cobra"
 )
 

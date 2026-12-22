@@ -3,7 +3,7 @@ package cli
 import (
 	"fmt"
 
-	"github.com/nexusriot/ai-houkai/internal/eval"
+	"github.com/nexusriot/ai-houkai-go/internal/eval"
 	"github.com/spf13/cobra"
 )
 

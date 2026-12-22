@@ -15,7 +15,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/nexusriot/ai-houkai/internal/vector"
+	"github.com/nexusriot/ai-houkai-go/internal/vector"
 )
 
 // Curation operations graduated from ai-houkai-service (D). Merge in

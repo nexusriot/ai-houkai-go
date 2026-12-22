@@ -4,7 +4,7 @@ import (
 	"errors"
 	"net/http"
 
-	"github.com/nexusriot/ai-houkai/internal/memory"
+	"github.com/nexusriot/ai-houkai-go/internal/memory"
 )
 
 // Curation routes graduated from ai-houkai-service (D).

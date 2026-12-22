@@ -17,9 +17,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nexusriot/ai-houkai/internal/httpserver"
-	"github.com/nexusriot/ai-houkai/internal/memory"
-	"github.com/nexusriot/ai-houkai/internal/vector"
+	"github.com/nexusriot/ai-houkai-go/internal/httpserver"
+	"github.com/nexusriot/ai-houkai-go/internal/memory"
+	"github.com/nexusriot/ai-houkai-go/internal/vector"
 )
 
 // stubEmbedder mirrors the deterministic test embedder used in the memory pkg.

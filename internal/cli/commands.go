@@ -12,10 +12,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nexusriot/ai-houkai/internal/decay"
-	"github.com/nexusriot/ai-houkai/internal/memory"
-	reflectpkg "github.com/nexusriot/ai-houkai/internal/reflect"
-	"github.com/nexusriot/ai-houkai/internal/timeparse"
+	"github.com/nexusriot/ai-houkai-go/internal/decay"
+	"github.com/nexusriot/ai-houkai-go/internal/memory"
+	reflectpkg "github.com/nexusriot/ai-houkai-go/internal/reflect"
+	"github.com/nexusriot/ai-houkai-go/internal/timeparse"
 	"github.com/spf13/cobra"
 )
 

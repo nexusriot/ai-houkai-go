@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nexusriot/ai-houkai/internal/memory"
+	"github.com/nexusriot/ai-houkai-go/internal/memory"
 )
 
 // remember stores a memory through the HTTP API and returns its id.

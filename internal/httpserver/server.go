@@ -72,8 +72,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nexusriot/ai-houkai/internal/memory"
-	"github.com/nexusriot/ai-houkai/internal/timeparse"
+	"github.com/nexusriot/ai-houkai-go/internal/memory"
+	"github.com/nexusriot/ai-houkai-go/internal/timeparse"
 )
 
 const maxBody = 4 << 20 // 4 MiB cap on request bodies
@@ -107,7 +107,7 @@ type Server struct {
 }
 
 // New builds a Server. path/collection are reported by /health and /stats;
-// token (when non-empty) gates every route except /health.
+// token (when non-empty) gates every route except /health and /ready.
 func New(store *memory.MemoryStore, path, collection, token string) *Server {
 	return &Server{store: store, path: path, collection: collection, token: token}
 }

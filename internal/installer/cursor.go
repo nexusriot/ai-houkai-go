@@ -44,7 +44,7 @@ type CursorInstaller struct {
 func DefaultCursorInstaller() CursorInstaller {
 	home, _ := os.UserHomeDir()
 	return CursorInstaller{
-		MemoryPath:   filepath.Join(home, ".ai_houkai"),
+		MemoryPath:   filepath.Join(home, ".ai_houkai", ".chroma"),
 		Collection:   "cursor",
 		SettingsPath: filepath.Join(home, ".cursor", "mcp.json"),
 		ServerName:   "ai-houkai",

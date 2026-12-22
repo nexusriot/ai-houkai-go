@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -115,5 +116,67 @@ func TestVerify(t *testing.T) {
 	}
 	if !inst.Verify() {
 		t.Error("Verify should be true after install")
+	}
+}
+
+// ~/.claude.json holds Claude Code's own state as well as mcpServers, so the
+// installer must not replace a file it cannot parse.
+func TestInstallRefusesUnparseableConfig(t *testing.T) {
+	settings := filepath.Join(t.TempDir(), ".claude.json")
+	original := []byte("{not json")
+	if err := os.WriteFile(settings, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inst := ClaudeCodeInstaller{SettingsPath: settings, ServerName: "ai-houkai", BinaryPath: "ai-houkai-mcp"}
+	if _, err := inst.Install(); err == nil {
+		t.Fatal("Install overwrote an unparseable config instead of refusing")
+	}
+	got, err := os.ReadFile(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(original) {
+		t.Errorf("config was modified: %q", got)
+	}
+}
+
+// Unrelated keys survive the merge exactly, including numbers float64 cannot
+// hold and characters the default encoder would escape.
+func TestInstallPreservesUnrelatedState(t *testing.T) {
+	settings := filepath.Join(t.TempDir(), ".claude.json")
+	original := `{"numStartups": 12345678901234567890, "tip": "a<b && c>d", "mcpServers": {"other": {"command": "x"}}}`
+	if err := os.WriteFile(settings, []byte(original), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	inst := ClaudeCodeInstaller{SettingsPath: settings, ServerName: "ai-houkai", BinaryPath: "ai-houkai-mcp"}
+	if _, err := inst.Install(); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	data, err := os.ReadFile(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(data)
+	for _, want := range []string{"12345678901234567890", "a<b && c>d", `"other"`, `"ai-houkai"`} {
+		if !strings.Contains(text, want) {
+			t.Errorf("merged config lost %q:\n%s", want, text)
+		}
+	}
+	fi, err := os.Stat(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o644 {
+		t.Errorf("file mode changed to %v", fi.Mode().Perm())
+	}
+}
+
+func TestDefaultInstallerTargetsWhatClaudeCodeReads(t *testing.T) {
+	i := DefaultInstaller()
+	if filepath.Base(i.SettingsPath) != ".claude.json" {
+		t.Errorf("SettingsPath = %q, want ~/.claude.json", i.SettingsPath)
+	}
+	if filepath.Base(i.MemoryPath) != ".chroma" {
+		t.Errorf("MemoryPath = %q, want the store directory itself", i.MemoryPath)
 	}
 }

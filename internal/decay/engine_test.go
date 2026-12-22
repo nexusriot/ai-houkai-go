@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nexusriot/ai-houkai/internal/memory"
+	"github.com/nexusriot/ai-houkai-go/internal/memory"
 )
 
 // fakeStore implements Storable for unit tests.

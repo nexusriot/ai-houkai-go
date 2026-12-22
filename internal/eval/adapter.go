@@ -7,7 +7,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/nexusriot/ai-houkai/internal/memory"
+	"github.com/nexusriot/ai-houkai-go/internal/memory"
 )
 
 // StoreAdapter bridges *memory.MemoryStore to the Recaller interface.

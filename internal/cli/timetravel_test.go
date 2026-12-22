@@ -5,8 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/nexusriot/ai-houkai/internal/memory"
-	"github.com/nexusriot/ai-houkai/internal/vector"
+	"github.com/nexusriot/ai-houkai-go/internal/memory"
+	"github.com/nexusriot/ai-houkai-go/internal/vector"
 )
 
 // The time-travel commands exist precisely for memories that may no longer be

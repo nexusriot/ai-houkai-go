@@ -5,7 +5,7 @@ import (
 	"math"
 	"time"
 
-	"github.com/nexusriot/ai-houkai/internal/memory"
+	"github.com/nexusriot/ai-houkai-go/internal/memory"
 )
 
 // Engine applies time-based decay to prune stale memories.

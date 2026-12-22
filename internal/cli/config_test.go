@@ -234,3 +234,21 @@ func TestStoreConfigImportance(t *testing.T) {
 		t.Fatal(`default_importance = "auto" must enable heuristic scoring`)
 	}
 }
+
+func TestResolveConfigExpandsTildeInStorePath(t *testing.T) {
+	home := t.TempDir()
+	withEnv(t, map[string]string{
+		"HOME":             home,
+		"AI_HOUKAI_CONFIG": filepath.Join(home, "absent.toml"),
+		"AI_HOUKAI_PATH":   "~/mem/.chroma",
+	})
+	cfg := ResolveConfig("", "")
+	want := filepath.Join(home, "mem", ".chroma")
+	if cfg.StorePath != want {
+		t.Errorf("StorePath = %q, want %q", cfg.StorePath, want)
+	}
+	// A tilde anywhere else is an ordinary path character.
+	if got := expandHome("/data/~backup"); got != "/data/~backup" {
+		t.Errorf("expandHome touched a non-leading tilde: %q", got)
+	}
+}

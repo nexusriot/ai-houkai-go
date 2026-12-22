@@ -6,7 +6,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/nexusriot/ai-houkai/internal/httpserver"
+	"github.com/nexusriot/ai-houkai-go/internal/httpserver"
 	"github.com/spf13/cobra"
 )
 
@@ -28,7 +28,7 @@ Reuses the store selected by --store/--collection. Examples:
   curl -s localhost:8077/memories -d '{"text":"remember this","type":"semantic"}'
 
 Pass --token (or set AI_HOUKAI_HTTP_TOKEN) to require
-'Authorization: Bearer <token>' on every request except /health. The server
+'Authorization: Bearer <token>' on every request except /health and /ready. The server
 binds 127.0.0.1 by default — set --host 0.0.0.0 only behind a trusted network
 or reverse proxy.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -58,6 +58,6 @@ or reverse proxy.`,
 	cmd.Flags().StringVarP(&host, "host", "H", "127.0.0.1", "Bind address")
 	cmd.Flags().IntVarP(&port, "port", "p", 8077, "Bind port")
 	cmd.Flags().StringVar(&token, "token", "",
-		"Require 'Authorization: Bearer <token>' on every request except /health (env: AI_HOUKAI_HTTP_TOKEN)")
+		"Require 'Authorization: Bearer <token>' on every request except /health and /ready (env: AI_HOUKAI_HTTP_TOKEN)")
 	return cmd
 }

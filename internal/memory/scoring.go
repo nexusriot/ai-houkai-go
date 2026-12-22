@@ -4,7 +4,7 @@ import (
 	"math"
 	"sort"
 
-	"github.com/nexusriot/ai-houkai/internal/vector"
+	"github.com/nexusriot/ai-houkai-go/internal/vector"
 )
 
 // cand is a scoring candidate: a memory plus its raw cosine similarity and

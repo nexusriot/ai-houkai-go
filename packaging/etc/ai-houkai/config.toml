@@ -23,7 +23,7 @@ collection         = "ai_houkai"
 
 # Defaults applied when callers omit the field.
 
-default_type       = "episodic"
+default_type       = "semantic"
 
 # A float 0..1, or the string "auto" to score importance heuristically from
 # the text (standing instructions ≈ 0.9, decisions ≈ 0.75, completions ≈ 0.6,

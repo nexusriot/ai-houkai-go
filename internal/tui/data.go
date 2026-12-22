@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nexusriot/ai-houkai/internal/memory"
+	"github.com/nexusriot/ai-houkai-go/internal/memory"
 )
 
 // Row is one list row: id8, type, importance, age, extra (rel/score), snippet.

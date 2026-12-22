@@ -10,12 +10,12 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
-	"github.com/nexusriot/ai-houkai/internal/eval"
-	"github.com/nexusriot/ai-houkai/internal/maintenance"
-	"github.com/nexusriot/ai-houkai/internal/memory"
-	reflectpkg "github.com/nexusriot/ai-houkai/internal/reflect"
-	"github.com/nexusriot/ai-houkai/internal/timeparse"
-	"github.com/nexusriot/ai-houkai/internal/version"
+	"github.com/nexusriot/ai-houkai-go/internal/eval"
+	"github.com/nexusriot/ai-houkai-go/internal/maintenance"
+	"github.com/nexusriot/ai-houkai-go/internal/memory"
+	reflectpkg "github.com/nexusriot/ai-houkai-go/internal/reflect"
+	"github.com/nexusriot/ai-houkai-go/internal/timeparse"
+	"github.com/nexusriot/ai-houkai-go/internal/version"
 )
 
 // New wires up the MCP server with all 41 tools.

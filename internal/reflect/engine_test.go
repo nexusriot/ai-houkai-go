@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nexusriot/ai-houkai/internal/memory"
-	"github.com/nexusriot/ai-houkai/internal/vector"
+	"github.com/nexusriot/ai-houkai-go/internal/memory"
+	"github.com/nexusriot/ai-houkai-go/internal/vector"
 )
 
 // setPolarity rewrites the polarity in an episode item's stored metadata.

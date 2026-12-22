@@ -33,7 +33,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nexusriot/ai-houkai/internal/memory"
+	"github.com/nexusriot/ai-houkai-go/internal/memory"
 )
 
 // Providers lists the accepted summarizer spec providers.

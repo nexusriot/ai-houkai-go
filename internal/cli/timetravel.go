@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nexusriot/ai-houkai/internal/memory"
-	"github.com/nexusriot/ai-houkai/internal/timeparse"
+	"github.com/nexusriot/ai-houkai-go/internal/memory"
+	"github.com/nexusriot/ai-houkai-go/internal/timeparse"
 	"github.com/spf13/cobra"
 )
 

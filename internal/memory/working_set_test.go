@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nexusriot/ai-houkai/internal/vector"
+	"github.com/nexusriot/ai-houkai-go/internal/vector"
 )
 
 // Pinned tier (F3), idempotent writes (F4) and the trust tier (G).

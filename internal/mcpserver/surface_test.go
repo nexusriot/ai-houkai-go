@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nexusriot/ai-houkai/internal/memory"
+	"github.com/nexusriot/ai-houkai-go/internal/memory"
 )
 
 // Store capabilities that previously had no MCP surface (A3): get, subgraph,

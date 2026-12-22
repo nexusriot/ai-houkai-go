@@ -14,7 +14,7 @@ cd "$REPO_ROOT"
 
 VERSION="${VERSION:-$(git -C "$REPO_ROOT" describe --tags --always --dirty 2>/dev/null || echo "dev")}"
 BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-LDFLAGS="-s -w -X github.com/nexusriot/ai-houkai/internal/version.Version=${VERSION} -X github.com/nexusriot/ai-houkai/internal/version.BuildTime=${BUILD_TIME}"
+LDFLAGS="-s -w -X github.com/nexusriot/ai-houkai-go/internal/version.Version=${VERSION} -X github.com/nexusriot/ai-houkai-go/internal/version.BuildTime=${BUILD_TIME}"
 
 # Targets: GOOS/GOARCH
 TARGETS=(

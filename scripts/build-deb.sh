@@ -170,7 +170,7 @@ Type=simple
 ExecStart=/usr/bin/ai-houkai-mcp
 Restart=on-failure
 RestartSec=5
-Environment=AI_HOUKAI_PATH=%h/.ai_houkai
+Environment=AI_HOUKAI_PATH=%h/.ai_houkai/.chroma
 Environment=AI_HOUKAI_COLLECTION=ai_houkai
 
 [Install]

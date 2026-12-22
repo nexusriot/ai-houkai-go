@@ -14,8 +14,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nexusriot/ai-houkai/internal/memory"
-	"github.com/nexusriot/ai-houkai/internal/vector"
+	"github.com/nexusriot/ai-houkai-go/internal/memory"
+	"github.com/nexusriot/ai-houkai-go/internal/vector"
 	"github.com/spf13/cobra"
 )
 

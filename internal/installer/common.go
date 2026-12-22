@@ -7,6 +7,7 @@ package installer
 // differences are the file location and the JSON schema the client expects.
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -33,15 +34,41 @@ func ResolveMCPCommand() string {
 // loadJSONFile loads a JSON config file, returning an empty map if the file
 // is missing or unparseable (the installer will overwrite it).
 func loadJSONFile(path string) map[string]any {
-	data, err := os.ReadFile(path)
+	out, err := loadJSONFileStrict(path)
 	if err != nil {
 		return map[string]any{}
 	}
-	var out map[string]any
-	if err := json.Unmarshal(data, &out); err != nil || out == nil {
-		return map[string]any{}
-	}
 	return out
+}
+
+// loadJSONFileStrict is loadJSONFile for a file the installer must not
+// clobber: a missing or empty file is an empty config, but one that exists
+// and does not parse is an error rather than something to overwrite.
+//
+// Numbers are kept as json.Number. Decoding into float64 would rewrite a large
+// integer or a long decimal that the client wrote, and the file being patched
+// may carry far more than the one block this installer owns.
+func loadJSONFileStrict(path string) (map[string]any, error) {
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return map[string]any{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return map[string]any{}, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var out map[string]any
+	if err := dec.Decode(&out); err != nil {
+		return nil, fmt.Errorf("%s is not valid JSON: %w", path, err)
+	}
+	if out == nil {
+		return nil, fmt.Errorf("%s is not a JSON object", path)
+	}
+	return out, nil
 }
 
 // writeJSONFile writes config to path (creating parent dirs).
@@ -51,11 +78,41 @@ func writeJSONFile(path string, config map[string]any) error {
 			return err
 		}
 	}
-	out, err := json.MarshalIndent(config, "", "  ")
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(config); err != nil {
+		return err
+	}
+	// Write beside the target and rename over it, so a crash or a full disk
+	// mid-write leaves the previous config intact instead of a truncated one.
+	mode := os.FileMode(0o600)
+	if fi, err := os.Stat(path); err == nil {
+		mode = fi.Mode().Perm()
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(out, '\n'), 0o600)
+	tmpName := tmp.Name()
+	_, werr := tmp.Write(buf.Bytes())
+	if werr == nil {
+		werr = tmp.Sync()
+	}
+	if cerr := tmp.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr == nil {
+		werr = os.Chmod(tmpName, mode)
+	}
+	if werr == nil {
+		werr = os.Rename(tmpName, path)
+	}
+	if werr != nil {
+		os.Remove(tmpName)
+	}
+	return werr
 }
 
 // VerifyBinary checks that the ai-houkai-mcp binary is reachable. It returns
@@ -149,8 +206,30 @@ func mergeServerBlock(
 	block map[string]any,
 	defaults map[string]any,
 ) (string, error) {
+	return mergeServerBlockWith(loadJSONFile, path, configKey, serverName, block, defaults)
+}
+
+// mergeServerBlockStrict is mergeServerBlock for a file that holds more than
+// MCP configuration: it refuses to touch a file it cannot parse.
+func mergeServerBlockStrict(
+	path, configKey, serverName string,
+	block map[string]any,
+) (string, error) {
 	path = expandHome(path)
-	config := loadJSONFile(path)
+	if _, err := loadJSONFileStrict(path); err != nil {
+		return path, fmt.Errorf("refusing to overwrite: %w", err)
+	}
+	return mergeServerBlockWith(loadJSONFile, path, configKey, serverName, block, nil)
+}
+
+func mergeServerBlockWith(
+	load func(string) map[string]any,
+	path, configKey, serverName string,
+	block map[string]any,
+	defaults map[string]any,
+) (string, error) {
+	path = expandHome(path)
+	config := load(path)
 	for k, v := range defaults {
 		if _, ok := config[k]; !ok {
 			config[k] = v

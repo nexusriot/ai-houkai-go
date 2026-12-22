@@ -13,7 +13,7 @@ import (
 	"reflect"
 
 	"github.com/google/uuid"
-	"github.com/nexusriot/ai-houkai/internal/vector"
+	"github.com/nexusriot/ai-houkai-go/internal/vector"
 )
 
 // ImportConflictPolicy controls what happens when an imported memory's

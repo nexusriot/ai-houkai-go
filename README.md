@@ -86,8 +86,8 @@ make install-user    # → ~/.local/bin
 The easy way:
 
 ```bash
-houkai install                          # patches ~/.claude/settings.json
-houkai install --project                # → ./.claude/settings.json
+houkai install                          # patches ~/.claude.json
+houkai install --project                # → ./.mcp.json
 ```
 
 After restarting Claude Code, all 41 `mcp__ai-houkai__*` tools become
@@ -97,8 +97,9 @@ available. Cursor and OpenCode are supported too — see
 #### Manual registration
 
 If you'd rather not run the installer (sandboxed environment, you want to
-review the change first, or you're managing `settings.json` in dotfiles),
-add the block below to `~/.claude/settings.json` by hand. Merge it with any
+review the change first, or you're managing your config in dotfiles),
+add the block below to `~/.claude.json` by hand (Claude Code does not read
+`mcpServers` from `~/.claude/settings.json`). Merge it with any
 existing `mcpServers` object — don't overwrite it.
 
 ```json
@@ -108,7 +109,7 @@ existing `mcpServers` object — don't overwrite it.
       "command": "ai-houkai-mcp",
       "args": [],
       "env": {
-        "AI_HOUKAI_PATH": "/home/YOU/.ai_houkai",
+        "AI_HOUKAI_PATH": "/home/YOU/.ai_houkai/.chroma",
         "AI_HOUKAI_COLLECTION": "ai_houkai"
       }
     }
@@ -126,9 +127,10 @@ Notes:
   `~/.ai_houkai/.chroma`). The journal, backups and maintenance state are
   written beside it, in its parent directory. `AI_HOUKAI_COLLECTION` is the chromem-go collection
   name — keep `ai_houkai` unless you want multiple isolated stores.
-- For per-project memory, put the same block in `./.claude/settings.json`
-  inside the project root with a project-local `AI_HOUKAI_PATH` (e.g.
-  `"$PWD/.ai_houkai"` resolved to absolute) and a distinct collection.
+- For per-project memory, put the same block in `./.mcp.json` in the project
+  root with a project-local `AI_HOUKAI_PATH` (e.g. `"$PWD/.ai_houkai/.chroma"`
+  resolved to absolute) and a distinct collection. A leading `~/` in
+  `AI_HOUKAI_PATH` or `store_path` is expanded.
 - Extra env vars (`AI_HOUKAI_EMBED_PROVIDER`, `AI_HOUKAI_OLLAMA_URL`,
   `AI_HOUKAI_OLLAMA_MODEL`, `AI_HOUKAI_DO_MODEL`, `OPENAI_API_KEY`,
   `DIGITALOCEAN_TOKEN`, `AI_HOUKAI_CONFIG`,
@@ -640,13 +642,13 @@ houkai --format json list --limit 1000 \
 houkai install
 
 # project-scope, with a project-local store
-houkai install --project --memory-path "$PWD/.ai_houkai"
+houkai install --project --memory-path "$PWD/.ai_houkai/.chroma"
 
 # point at a non-PATH binary
 houkai install --binary /opt/ai-houkai/ai-houkai-mcp
 
 # write to a custom settings file (useful for testing)
-houkai install --settings /tmp/settings.json
+houkai install --settings /tmp/claude.json
 ```
 
 ---
@@ -810,9 +812,7 @@ Behavioural notes:
 
 - The built-in default memory type is **`semantic`** — the store, MCP
   `remember`, HTTP `POST /memories`, and the CLI's `default_type`. Rows
-  persisted without a type also read back as `semantic`. Two exceptions: the
-  packaged `/etc/ai-houkai/config.toml` sets `default_type = "episodic"`, so
-  a `.deb` install defaults to episodic until that line is changed, and
+  persisted without a type also read back as `semantic`. One exception:
   `houkai ingest` defaults `--type` to `episodic`.
 - Enum-ish inputs (`type`, `rel`, `mode`, `fusion`, `on_conflict`,
   `direction`, import policy) are validated against closed vocabularies;

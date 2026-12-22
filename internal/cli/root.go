@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/nexusriot/ai-houkai/internal/embed"
-	"github.com/nexusriot/ai-houkai/internal/memory"
-	"github.com/nexusriot/ai-houkai/internal/vector"
-	"github.com/nexusriot/ai-houkai/internal/version"
+	"github.com/nexusriot/ai-houkai-go/internal/embed"
+	"github.com/nexusriot/ai-houkai-go/internal/memory"
+	"github.com/nexusriot/ai-houkai-go/internal/vector"
+	"github.com/nexusriot/ai-houkai-go/internal/version"
 	"github.com/spf13/cobra"
 )
 

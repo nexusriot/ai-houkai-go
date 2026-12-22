@@ -20,10 +20,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nexusriot/ai-houkai/internal/httpserver"
-	"github.com/nexusriot/ai-houkai/internal/mcpserver"
-	"github.com/nexusriot/ai-houkai/internal/memory"
-	"github.com/nexusriot/ai-houkai/internal/vector"
+	"github.com/nexusriot/ai-houkai-go/internal/httpserver"
+	"github.com/nexusriot/ai-houkai-go/internal/mcpserver"
+	"github.com/nexusriot/ai-houkai-go/internal/memory"
+	"github.com/nexusriot/ai-houkai-go/internal/vector"
 )
 
 type manifest struct {

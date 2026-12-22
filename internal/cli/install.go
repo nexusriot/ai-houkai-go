@@ -3,7 +3,7 @@ package cli
 import (
 	"fmt"
 
-	"github.com/nexusriot/ai-houkai/internal/installer"
+	"github.com/nexusriot/ai-houkai-go/internal/installer"
 	"github.com/spf13/cobra"
 )
 
@@ -147,8 +147,8 @@ func newInstallCmd() *cobra.Command {
 func newInstallClaudeCodeCmd() *cobra.Command {
 	return newInstallClientCmd(installClient{
 		use:         "claude-code",
-		short:       "Register ai-houkai-mcp in Claude Code settings.json",
-		projectPath: ".claude/settings.json",
+		short:       "Register ai-houkai-mcp with Claude Code (~/.claude.json, or ./.mcp.json with --project)",
+		projectPath: ".mcp.json",
 		newInstaller: func() (clientInstaller, target) {
 			i := installer.DefaultInstaller()
 			return &i, target{&i.MemoryPath, &i.Collection, &i.BinaryPath, &i.SettingsPath}

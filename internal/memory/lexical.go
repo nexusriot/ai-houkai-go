@@ -4,7 +4,7 @@ import (
 	"context"
 	"sort"
 
-	"github.com/nexusriot/ai-houkai/internal/vector"
+	"github.com/nexusriot/ai-houkai-go/internal/vector"
 )
 
 // lexicalMaxTokens caps how many query tokens a corpus-lexical recall probes.

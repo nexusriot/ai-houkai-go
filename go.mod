@@ -1,4 +1,4 @@
-module github.com/nexusriot/ai-houkai
+module github.com/nexusriot/ai-houkai-go
 
 go 1.25.5
 

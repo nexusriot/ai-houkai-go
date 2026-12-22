@@ -41,7 +41,7 @@ type OpenCodeInstaller struct {
 func DefaultOpenCodeInstaller() OpenCodeInstaller {
 	home, _ := os.UserHomeDir()
 	return OpenCodeInstaller{
-		MemoryPath:   filepath.Join(home, ".ai_houkai"),
+		MemoryPath:   filepath.Join(home, ".ai_houkai", ".chroma"),
 		Collection:   "opencode",
 		SettingsPath: filepath.Join(home, ".config", "opencode", "opencode.json"),
 		ServerName:   "ai-houkai",

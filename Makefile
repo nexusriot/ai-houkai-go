@@ -4,8 +4,8 @@ DIST_DIR := dist
 E2E_IMAGE ?= ai-houkai-e2e
 
 LDFLAGS  := -s -w \
-	-X github.com/nexusriot/ai-houkai/internal/version.Version=$(VERSION) \
-	-X github.com/nexusriot/ai-houkai/internal/version.BuildTime=$(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+	-X github.com/nexusriot/ai-houkai-go/internal/version.Version=$(VERSION) \
+	-X github.com/nexusriot/ai-houkai-go/internal/version.BuildTime=$(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 
 .PHONY: build release deb deb-amd64 deb-arm64 macos macos-arm64 macos-amd64 test e2e vet clean install install-user help
 
