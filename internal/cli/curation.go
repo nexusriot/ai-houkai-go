@@ -204,14 +204,18 @@ func newPathCmd() *cobra.Command {
 			if len(hops) == 0 {
 				return fmt.Errorf("no path within %d hops", maxDepth)
 			}
+			texts, err := store.PathTexts(cmd.Context(), hops)
+			if err != nil {
+				return err
+			}
 			for i, h := range hops {
 				arrow := "   "
 				if i > 0 {
 					arrow = "─" + h.Rel + "→"
 				}
 				text := "(missing)"
-				if mem, gerr := store.GetByID(cmd.Context(), h.ID); gerr == nil {
-					text = truncate(mem.Text, 60)
+				if found, ok := texts[h.ID]; ok {
+					text = truncate(found, 60)
 				}
 				fmt.Printf("%s %s  %s\n", arrow, fmtID(h.ID), text)
 			}
@@ -251,7 +255,7 @@ func newTrashPutCmd() *cobra.Command {
 				return fmt.Errorf("memory %q not found", args[0])
 			}
 			fmt.Printf("Trashed %s. Restore with: houkai trash restore %s\n",
-				fmtID(mem.ID), mem.ID[:8])
+				fmtID(mem.ID), fmtID(mem.ID))
 			return nil
 		},
 	}

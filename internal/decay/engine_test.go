@@ -168,15 +168,19 @@ type trashingStore struct {
 	trashed []string
 }
 
-func (f *trashingStore) Trash(_ context.Context, id string) (bool, error) {
-	f.trashed = append(f.trashed, id)
-	for i, m := range f.mems {
-		if m.ID == id {
-			f.mems = append(f.mems[:i], f.mems[i+1:]...)
-			return true, nil
+func (f *trashingStore) TrashMany(_ context.Context, ids []string) ([]string, error) {
+	var gone []string
+	for _, id := range ids {
+		f.trashed = append(f.trashed, id)
+		for i, m := range f.mems {
+			if m.ID == id {
+				f.mems = append(f.mems[:i], f.mems[i+1:]...)
+				gone = append(gone, id)
+				break
+			}
 		}
 	}
-	return false, nil
+	return gone, nil
 }
 
 // Decay is driven by tunable constants, so a mis-set MinScore used to destroy
@@ -235,7 +239,7 @@ func TestPruneFallsBackToForgetWithoutTrash(t *testing.T) {
 	}
 }
 
-// failingTrash accepts Trash calls but reports that nothing was removed, the
+// failingTrash accepts TrashMany calls but reports that nothing was removed, the
 // way a vanished row or a failed trash write does.
 type failingTrash struct{ mems []memory.Memory }
 
@@ -243,7 +247,9 @@ func (f *failingTrash) ListRecentPage(_ context.Context, _ memory.ListRecentOpts
 	return f.mems, nil
 }
 func (f *failingTrash) Forget(_ context.Context, _ string) (bool, error) { return false, nil }
-func (f *failingTrash) Trash(_ context.Context, _ string) (bool, error)  { return false, nil }
+func (f *failingTrash) TrashMany(_ context.Context, _ []string) ([]string, error) {
+	return nil, nil
+}
 
 // Prune's return value is the caller's audit trail, and the scheduler adds its
 // length to a cumulative total. Counting a row it did not manage to remove
@@ -260,5 +266,20 @@ func TestPruneDoesNotReportAFailedTrash(t *testing.T) {
 	}
 	if len(pruned) != 0 {
 		t.Errorf("reported %d pruned, want 0 when the trash write failed", len(pruned))
+	}
+}
+
+func TestPruneKeepsFacts(t *testing.T) {
+	old := float64(time.Now().Unix() - 1000*86400)
+	store := &fakeStore{mems: []memory.Memory{
+		{ID: "fact", Text: "api owner Ana", Type: memory.Semantic, FactSubject: "api",
+			FactPredicate: "owner", FactObject: "Ana", Importance: 0.1, LastAccessed: old, CreatedAt: old},
+		{ID: "note", Text: "note", Type: memory.Semantic, Importance: 0.1, LastAccessed: old, CreatedAt: old},
+	}}
+	if _, err := New(store, 0.1, 0.05, nil, 0).Prune(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.forgot) != 1 || store.forgot[0] != "note" {
+		t.Errorf("forgot %v, want only the note", store.forgot)
 	}
 }

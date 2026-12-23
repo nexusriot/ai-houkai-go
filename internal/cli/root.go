@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/nexusriot/ai-houkai-go/internal/capabilities"
+	"github.com/nexusriot/ai-houkai-go/internal/drain"
 	"github.com/nexusriot/ai-houkai-go/internal/embed"
+	"github.com/nexusriot/ai-houkai-go/internal/entities"
 	"github.com/nexusriot/ai-houkai-go/internal/memory"
 	"github.com/nexusriot/ai-houkai-go/internal/vector"
 	"github.com/nexusriot/ai-houkai-go/internal/version"
@@ -40,6 +43,35 @@ func fmtFromCtx(ctx context.Context) OutputFormat {
 	return v
 }
 
+// withoutStore annotates a command that opens the store itself, or not at all.
+var withoutStore = map[string]string{"store": "none"}
+
+// openStore opens the configured store for the CLI.
+func openStore(cfg Config) (*memory.MemoryStore, *vector.ChromemBackend, error) {
+	var embedder embed.Embedder
+	switch cfg.EmbedProvider {
+	case embed.ProviderOpenAI:
+		if cfg.OpenAIKey == "" {
+			return nil, nil, fmt.Errorf("OPENAI_API_KEY is required for openai embed provider")
+		}
+		embedder = embed.NewOpenAI(cfg.OpenAIKey, cfg.OpenAIModel)
+	case embed.ProviderDigitalOcean:
+		if cfg.DOKey == "" {
+			return nil, nil, fmt.Errorf("DIGITALOCEAN_TOKEN (or do_api_key in config) is required for digitalocean embed provider")
+		}
+		embedder = embed.NewDigitalOcean(cfg.DOKey, cfg.DOModel)
+	default: // ollama
+		embedder = embed.NewOllama(cfg.OllamaURL, cfg.OllamaModel)
+	}
+
+	backend, err := vector.NewChromem(cfg.StorePath, cfg.Collection, cfg.EmbedDim)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open store: %w", err)
+	}
+
+	return memory.NewMemoryStore(backend, embedder, StoreConfig(cfg, "cli", false)), backend, nil
+}
+
 // NewRootCmd builds and returns the root cobra command.
 func NewRootCmd() *cobra.Command {
 	var storePath, collection, format string
@@ -58,37 +90,31 @@ func NewRootCmd() *cobra.Command {
 
 			cfg := ResolveConfig(storePath, collection)
 
-			var embedder embed.Embedder
-			switch cfg.EmbedProvider {
-			case embed.ProviderOpenAI:
-				if cfg.OpenAIKey == "" {
-					return fmt.Errorf("OPENAI_API_KEY is required for openai embed provider")
-				}
-				embedder = embed.NewOpenAI(cfg.OpenAIKey, cfg.OpenAIModel)
-			case embed.ProviderDigitalOcean:
-				if cfg.DOKey == "" {
-					return fmt.Errorf("DIGITALOCEAN_TOKEN (or do_api_key in config) is required for digitalocean embed provider")
-				}
-				embedder = embed.NewDigitalOcean(cfg.DOKey, cfg.DOModel)
-			default: // ollama
-				embedder = embed.NewOllama(cfg.OllamaURL, cfg.OllamaModel)
-			}
-
-			backend, err := vector.NewChromem(cfg.StorePath, cfg.Collection, cfg.EmbedDim)
-			if err != nil {
-				return fmt.Errorf("open store: %w", err)
-			}
-
-			store := memory.NewMemoryStore(backend, embedder, StoreConfig(cfg, "cli", false))
-
-			// Inject into context.
-			ctx := context.WithValue(cmd.Context(), storeKey, store)
-			ctx = context.WithValue(ctx, cfgKey, cfg)
+			ctx := context.WithValue(cmd.Context(), cfgKey, cfg)
 			ctx = context.WithValue(ctx, fmtKey, OutputFormat(format))
-			ctx = context.WithValue(ctx, backendKey, backend)
+			if cmd.Annotations["store"] != "none" {
+				store, backend, err := openStore(cfg)
+				if err != nil {
+					return err
+				}
+				ctx = context.WithValue(ctx, storeKey, store)
+				ctx = context.WithValue(ctx, backendKey, backend)
+			}
 			cmd.SetContext(ctx)
 			return nil
 		},
+	}
+
+	root.PersistentPostRunE = func(cmd *cobra.Command, _ []string) error {
+		store, ok := cmd.Context().Value(storeKey).(*memory.MemoryStore)
+		if !ok {
+			return nil
+		}
+		if err := drain.KeepSnapshot(cmd.Context(), store,
+			func() int { return hooksConfig().WakeupTokenBudget }); err != nil {
+			fmt.Fprintln(cmd.ErrOrStderr(), "Warning: could not refresh the wake-up snapshot:", err)
+		}
+		return nil
 	}
 
 	root.PersistentFlags().StringVarP(&storePath, "store", "s", "", "Path to chromem-go store (overrides config/env)")
@@ -99,6 +125,16 @@ func NewRootCmd() *cobra.Command {
 		newRememberCmd(),
 		newRecallCmd(),
 		newPackCmd(),
+		newAutoContextCmd(),
+		newWakeupCmd(),
+		newDiaryCmd(),
+		newFactCmd(),
+		newLinksCmd(),
+		newTopicsCmd(),
+		newEntitiesCmd(),
+		newSourcesCmd(),
+		newSpoolCmd(),
+		newRebuildVectorsCmd(),
 		newListCmd(),
 		newShowCmd(),
 		newForgetCmd(),
@@ -160,6 +196,8 @@ func StoreConfig(cfg Config, actor string, autoImportance bool) memory.StoreConf
 	}
 	storeCfg.Actor = actor
 	storeCfg.EmbeddingModel = embedModelName(cfg)
+	storeCfg.AutoEntities = entities.Auto(cfg.AutoEntities) != nil
+	storeCfg.ReadOnly = capabilities.ReadOnlyFromEnv() && (actor == "mcp" || actor == "http")
 	return storeCfg
 }
 

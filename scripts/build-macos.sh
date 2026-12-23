@@ -62,6 +62,7 @@ for arch in "${ARCHS[@]}"; do
 
     install -m 0755 "$bin_dir/ai-houkai-mcp"   "$stage/bin/ai-houkai-mcp"
     install -m 0755 "$bin_dir/ai-houkai-serve" "$stage/bin/ai-houkai-serve"
+    install -m 0755 "$bin_dir/ai-houkai-hook"  "$stage/bin/ai-houkai-hook"
     install -m 0755 "$bin_dir/houkai"          "$stage/bin/houkai"
     install -m 0644 "$REPO_ROOT/packaging/etc/ai-houkai/config.toml" \
         "$stage/share/ai-houkai/config.toml.example"
@@ -71,15 +72,15 @@ for arch in "${ARCHS[@]}"; do
 ai-houkai ${PKG_VERSION} — macOS (${pretty_arch})
 
 Install:
-  1. Copy bin/ai-houkai-mcp and bin/houkai into your PATH, e.g.:
+  1. Copy the programs in bin/ into your PATH, e.g.:
          sudo install -m 0755 bin/* /usr/local/bin/
 
   2. If you downloaded this tarball via a browser, macOS Gatekeeper will
      have attached a quarantine attribute. Strip it before first run:
-         xattr -d com.apple.quarantine /usr/local/bin/ai-houkai-mcp /usr/local/bin/houkai
+         xattr -d com.apple.quarantine /usr/local/bin/ai-houkai-* /usr/local/bin/houkai
 
   3. (Optional) Copy share/ai-houkai/config.toml.example to:
-         /usr/local/etc/ai-houkai/config.toml      (system-wide), or
+         /etc/ai-houkai/config.toml                (system-wide), or
          ~/.config/ai_houkai/config.toml           (per-user)
 
   4. Install Ollama (https://ollama.com) and pull the embedding model:

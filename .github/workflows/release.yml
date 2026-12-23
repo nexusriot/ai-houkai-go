@@ -33,11 +33,14 @@ jobs:
 
       # scripts/build.sh writes dist/<os>_<arch>/<binary>. A release asset is
       # named by its basename alone, so uploading those files directly would
-      # give twelve assets only three distinct names. One archive per platform
+      # give sixteen assets only four distinct names. One archive per platform
       # keeps every name unique.
       - name: Archive per platform
         run: |
-          ver="${GITHUB_REF_NAME#v}"; ver="${ver//\//-}"
+          # What was checked out, which `inputs.ref` may set to something else
+          # than the ref this workflow runs on.
+          ver="$(git describe --tags --always)"
+          ver="${ver#v}"; ver="${ver//\//-}"
           cd dist
           for d in */; do
             d="${d%/}"

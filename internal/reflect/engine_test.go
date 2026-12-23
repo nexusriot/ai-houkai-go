@@ -2,6 +2,7 @@ package reflect
 
 import (
 	"context"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -574,5 +575,61 @@ func TestReflectKeepsUnexpiredTTLSources(t *testing.T) {
 	}
 	if len(clusters) != 1 {
 		t.Errorf("Clusters() = %d, want 1 (a future TTL is still eligible)", len(clusters))
+	}
+}
+
+func TestReflectLeavesFactsAlone(t *testing.T) {
+	store := &fakeReflectStore{items: []vector.Item{
+		episode("a", []float32{1, 0, 0}, 0.9),
+		episode("b", []float32{0.99, 0.01, 0}, 0.5),
+	}}
+	store.items[1].Metadata["fact_predicate"] = "owner"
+	created, err := New(store, 0.9, 2, nil).Reflect(context.Background(), false, ConsolidateHard)
+	if err != nil || len(created) != 0 || len(store.forgotten) != 0 {
+		t.Errorf("created %v, forgot %v, %v; want nothing", created, store.forgotten, err)
+	}
+}
+
+func TestParseConsolidateMode(t *testing.T) {
+	for in, want := range map[string]ConsolidateMode{"soft": ConsolidateSoft, "true": ConsolidateSoft,
+		"hard": ConsolidateHard, "none": ConsolidateNone, "": ConsolidateNone} {
+		if got, err := ParseConsolidateMode(in); got != want || err != nil {
+			t.Errorf("%q → %q, %v, want %q", in, got, err, want)
+		}
+	}
+	if _, err := ParseConsolidateMode("HARD!"); err == nil {
+		t.Error("an unknown mode was accepted")
+	}
+}
+
+func TestReflectRespectsValidityAndTTL(t *testing.T) {
+	now := float64(time.Now().Unix())
+	meta := func(id string, m memory.Memory) vector.Item {
+		m.ID, m.Text, m.Type = id, "standup notes "+id, memory.Episodic
+		return vector.Item{ID: id, Content: m.Text, Embedding: []float32{1, 0}, Metadata: memory.MemoryToMetadata(m)}
+	}
+	store := &fakeReflectStore{items: []vector.Item{
+		meta("ended", memory.Memory{ValidUntil: now - 60}),
+		meta("later", memory.Memory{ValidFrom: now + 3600}),
+		meta("kept", memory.Memory{}),
+		meta("week", memory.Memory{ExpiresAt: now + 7*86400}),
+		meta("day", memory.Memory{ExpiresAt: now + 86400}),
+	}}
+	created, err := New(store, 0.9, 2, nil).Reflect(context.Background(), true, ConsolidateNone)
+	if err != nil || len(created) != 1 {
+		t.Fatal(created, err)
+	}
+	if text := created[0].Text; strings.Contains(text, "ended") || strings.Contains(text, "later") {
+		t.Errorf("restates what does not hold: %q", text)
+	}
+	if created[0].ExpiresAt != now+86400 {
+		t.Errorf("expires at %v, want with its shortest-lived source", created[0].ExpiresAt)
+	}
+	if _, err := New(store, 0.9, 2, nil).Reflect(context.Background(), false, ConsolidateHard); err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(store.forgotten)
+	if got := strings.Join(store.forgotten, " "); got != "day week" {
+		t.Errorf("deleted %q; the permanent source must outlive a summary that expires", got)
 	}
 }

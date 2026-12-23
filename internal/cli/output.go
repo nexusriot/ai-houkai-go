@@ -61,15 +61,19 @@ func fmtID(id string) string {
 
 // MemRow is a generic renderable row.
 type MemRow struct {
-	ID           string
-	Text         string
-	Type         string
-	Tags         []string
-	Importance   float32
-	Score        float32
-	CreatedAt    float64
-	SupersededBy string
+	ID           string   `json:"id"`
+	Text         string   `json:"text"`
+	Type         string   `json:"type"`
+	Tags         []string `json:"tags"`
+	Importance   float32  `json:"importance"`
+	Score        float32  `json:"score"`
+	Source       string   `json:"source"`
+	CreatedAt    float64  `json:"created_at"`
+	SupersededBy string   `json:"superseded_by"`
 }
+
+// oneLine keeps a memory of several lines in its own TSV row.
+var oneLine = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ", "\t", " ")
 
 func PrintRows(w io.Writer, rows []MemRow, format OutputFormat) {
 	switch format {
@@ -80,7 +84,11 @@ func PrintRows(w io.Writer, rows []MemRow, format OutputFormat) {
 		if rows == nil {
 			rows = []MemRow{}
 		}
-		b, _ := json.MarshalIndent(rows, "", "  ")
+		b, err := json.MarshalIndent(rows, "", "  ")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "cannot show the result as JSON:", err)
+			return
+		}
 		fmt.Fprintln(w, string(b))
 	case FormatTSV:
 		fmt.Fprintln(w, "id\ttype\timportance\tcreated_at\ttags\ttext")
@@ -88,8 +96,8 @@ func PrintRows(w io.Writer, rows []MemRow, format OutputFormat) {
 			fmt.Fprintf(w, "%s\t%s\t%.2f\t%s\t%s\t%s\n",
 				r.ID, r.Type, r.Importance,
 				time.Unix(int64(r.CreatedAt), 0).Format(time.RFC3339),
-				strings.Join(r.Tags, ","),
-				strings.ReplaceAll(r.Text, "\t", " "))
+				oneLine.Replace(strings.Join(r.Tags, ",")),
+				oneLine.Replace(r.Text))
 		}
 	default: // auto
 		if isTTY() {
@@ -116,7 +124,7 @@ func printRich(w io.Writer, rows []MemRow) {
 			impStyle.Render(fmt.Sprintf("%.2f", r.Importance)),
 			dimStyle.Render(fmtAge(r.CreatedAt)),
 			tagStyle.Render(strings.Join(r.Tags, ",")),
-			r.Text + dimStyle.Render(sup),
+			oneLine.Replace(r.Text) + dimStyle.Render(sup),
 		}
 		printRow(w, cells, colW)
 	}
@@ -134,10 +142,11 @@ func printRow(w io.Writer, cells []string, widths []int) {
 }
 
 func truncate(s string, n int) string {
-	if len(s) <= n {
+	r := []rune(s)
+	if len(r) <= n {
 		return s
 	}
-	return s[:n-1] + "…"
+	return string(r[:n-1]) + "…"
 }
 
 func stripAnsi(s string) string {

@@ -6,6 +6,8 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/nexusriot/ai-houkai-go/internal/capabilities"
+	"github.com/nexusriot/ai-houkai-go/internal/hooks"
 	"github.com/nexusriot/ai-houkai-go/internal/httpserver"
 	"github.com/spf13/cobra"
 )
@@ -14,6 +16,7 @@ func newServeCmd() *cobra.Command {
 	var host string
 	var port int
 	var token string
+	var readOnly bool
 
 	cmd := &cobra.Command{
 		Use:   "serve",
@@ -40,9 +43,19 @@ or reverse proxy.`,
 			if token == "" {
 				token = os.Getenv("AI_HOUKAI_HTTP_TOKEN")
 			}
+			if readOnly || capabilities.ReadOnlyFromEnv() {
+				store.EnterReadOnly()
+			}
+			hookCfg, err := hooks.LoadConfig()
+			if err != nil {
+				return err
+			}
 			auth := "(open — no auth)"
 			if token != "" {
 				auth = "(token required)"
+			}
+			if store.ReadOnly() {
+				auth += " (read-only)"
 			}
 			fmt.Fprintf(os.Stderr,
 				"AI-Houkai HTTP API → http://%s:%d  %s\nstore: %s  collection: %s\nPress Ctrl-C to stop.\n",
@@ -52,12 +65,14 @@ or reverse proxy.`,
 			defer stop()
 
 			srv := httpserver.New(store, cfg.StorePath, cfg.Collection, token)
-			return srv.ListenAndServe(ctx, host, port)
+			return srv.Serve(ctx, host, port, hookCfg)
 		},
 	}
 	cmd.Flags().StringVarP(&host, "host", "H", "127.0.0.1", "Bind address")
 	cmd.Flags().IntVarP(&port, "port", "p", 8077, "Bind port")
 	cmd.Flags().StringVar(&token, "token", "",
 		"Require 'Authorization: Bearer <token>' on every request except /health and /ready (env: AI_HOUKAI_HTTP_TOKEN)")
+	cmd.Flags().BoolVar(&readOnly, "read-only", false,
+		"Refuse every request that changes something (env: AI_HOUKAI_READ_ONLY)")
 	return cmd
 }

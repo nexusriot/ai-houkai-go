@@ -63,7 +63,28 @@ type Memory struct {
 	// these fields existed reads as "always valid" and nothing changes for it.
 	ValidFrom  float64 `json:"valid_from"`
 	ValidUntil float64 `json:"valid_until"`
+	// ChunkIndex is the position of this memory inside a tracked source
+	// (0-based), or NoChunk (-1) when it is not a source chunk.
+	ChunkIndex int `json:"chunk_index"`
+	// IdemKey is the caller-supplied idempotency key of a diary entry.
+	IdemKey string `json:"idem_key,omitempty"`
+	// Entities are the names (people, projects, identifiers) this memory is
+	// about, stored ";"-joined.
+	Entities []string `json:"entities"`
+	// FactSubject / FactPredicate / FactObject are set together, on facts only.
+	FactSubject   string `json:"fact_subject,omitempty"`
+	FactPredicate string `json:"fact_predicate,omitempty"`
+	FactObject    string `json:"fact_object,omitempty"`
 }
+
+// NoChunk is the ChunkIndex of a memory that is not part of a tracked source.
+const NoChunk = -1
+
+// EntitySep joins entity names in backend metadata.
+const EntitySep = ";"
+
+// IsFact reports whether the memory holds a structured fact.
+func (m Memory) IsFact() bool { return m.FactPredicate != "" }
 
 // TrustLevel is how much the ORIGIN of a memory is trusted:
 //
@@ -137,6 +158,8 @@ type MemoryWithScore struct {
 	// Explain, when non-nil, carries the per-signal score breakdown produced
 	// by Recall(..., Explain=true). Omitted from JSON otherwise.
 	Explain map[string]any `json:"explain,omitempty"`
+	// Around holds the neighbouring source chunks, when asked for.
+	Around *Around `json:"-"`
 }
 
 // FusionMode selects how the hybrid signals are combined.
@@ -165,6 +188,9 @@ type HybridWeights struct {
 	// "created" (default) scores by how recently the fact was learned — stable
 	// across recalls; "accessed" scores by how recently it was retrieved
 	// (self-reinforcing, the old behaviour). The empty string means "created".
+	// Entity is the additive boost for memories sharing entities with the query.
+	// 0 (default) disables the signal.
+	Entity       float32
 	RecencyBasis string
 }
 
@@ -191,6 +217,9 @@ type ExpandSpec struct {
 	// cosine-justified. When false (default) they are appended AFTER the top-k
 	// cut without relevance scoring; recall eligibility filters still apply.
 	Rerank bool
+	// ScoreBy selects how expanded neighbours are scored: "hop" (default, a
+	// fixed score decayed per hop) or "query" (their own similarity to the query).
+	ScoreBy string
 }
 
 type ConflictKind string
@@ -237,9 +266,11 @@ const (
 // MetadataToMemory reconstructs a Memory from chromem-go metadata + id + text.
 func MetadataToMemory(id, text string, meta map[string]string) Memory {
 	m := Memory{
-		ID:   id,
-		Text: text,
-		Type: Semantic, // default when metadata carries no type (matches Python)
+		ID:         id,
+		Text:       text,
+		ChunkIndex: NoChunk,
+		Entities:   []string{},
+		Type:       Semantic, // default when metadata carries no type (matches Python)
 	}
 	if v, ok := meta["type"]; ok {
 		m.Type = MemoryType(v)
@@ -306,6 +337,18 @@ func MetadataToMemory(id, text string, meta map[string]string) Memory {
 	if v, ok := meta["valid_until"]; ok {
 		m.ValidUntil, _ = strconv.ParseFloat(v, 64)
 	}
+	if v, ok := meta["chunk_index"]; ok && v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			m.ChunkIndex = n
+		}
+	}
+	m.IdemKey = meta["idem_key"]
+	if v := meta["entities"]; v != "" {
+		m.Entities = strings.Split(v, EntitySep)
+	}
+	m.FactSubject = meta["fact_subject"]
+	m.FactPredicate = meta["fact_predicate"]
+	m.FactObject = meta["fact_object"]
 	return m
 }
 
@@ -334,6 +377,13 @@ func MemoryToMetadata(m Memory) map[string]string {
 		"content_hash":  m.ContentHash,
 		"valid_from":    fmt.Sprintf("%f", m.ValidFrom),
 		"valid_until":   fmt.Sprintf("%f", m.ValidUntil),
+
+		"chunk_index":    strconv.Itoa(m.ChunkIndex),
+		"idem_key":       m.IdemKey,
+		"entities":       strings.Join(m.Entities, EntitySep),
+		"fact_subject":   m.FactSubject,
+		"fact_predicate": m.FactPredicate,
+		"fact_object":    m.FactObject,
 	}
 }
 
@@ -354,6 +404,10 @@ func (m Memory) ToDict() map[string]any {
 	tags := make([]any, len(m.Tags))
 	for i, t := range m.Tags {
 		tags[i] = t
+	}
+	entities := make([]any, len(m.Entities))
+	for i, e := range m.Entities {
+		entities[i] = e
 	}
 	links := make([]any, len(m.Links))
 	for i, l := range m.Links {
@@ -379,6 +433,13 @@ func (m Memory) ToDict() map[string]any {
 		"content_hash":  m.ContentHash,
 		"valid_from":    m.ValidFrom,
 		"valid_until":   m.ValidUntil,
+
+		"chunk_index":    m.ChunkIndex,
+		"idem_key":       m.IdemKey,
+		"entities":       entities,
+		"fact_subject":   m.FactSubject,
+		"fact_predicate": m.FactPredicate,
+		"fact_object":    m.FactObject,
 	}
 }
 
@@ -427,6 +488,23 @@ func MemoryFromDict(d map[string]any) Memory {
 			links = append(links, Link{To: asString(lm["to"]), Rel: asString(lm["rel"])})
 		}
 	}
+	entities := []string{}
+	switch raw := d["entities"].(type) {
+	case []any:
+		for _, e := range raw {
+			if s, ok := e.(string); ok && s != "" {
+				entities = append(entities, s)
+			}
+		}
+	case string:
+		if raw != "" {
+			entities = strings.Split(raw, EntitySep)
+		}
+	}
+	chunkIndex := NoChunk
+	if v, ok := d["chunk_index"]; ok && v != nil {
+		chunkIndex = asInt(v)
+	}
 	mt := MemoryType(asString(d["type"]))
 	if mt == "" {
 		mt = Semantic
@@ -451,6 +529,13 @@ func MemoryFromDict(d map[string]any) Memory {
 		ContentHash:  asString(d["content_hash"]),
 		ValidFrom:    asFloat(d["valid_from"]),
 		ValidUntil:   asFloat(d["valid_until"]),
+
+		ChunkIndex:    chunkIndex,
+		IdemKey:       asString(d["idem_key"]),
+		Entities:      entities,
+		FactSubject:   asString(d["fact_subject"]),
+		FactPredicate: asString(d["fact_predicate"]),
+		FactObject:    asString(d["fact_object"]),
 	}
 }
 

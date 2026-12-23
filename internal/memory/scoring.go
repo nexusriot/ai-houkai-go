@@ -225,7 +225,7 @@ func scoreSemantic(cands []cand, w HybridWeights, tag string, inclSup bool, minC
 // scoreWeighted is the default hybrid blend: cw·cosine + lw·bm25 + rw·recency +
 // iw·importance + pw·polarity, with a zero-lexical renormalisation when the
 // query produces no lexical signal at all. bm25 is aligned to cands by index.
-func (s *MemoryStore) scoreWeighted(cands []cand, bm25 []float32, w HybridWeights, tag string, inclSup bool, minCosine *float32, expl map[string]map[string]any, now float64) []scoredCand {
+func (s *MemoryStore) scoreWeighted(query string, cands []cand, bm25 []float32, w HybridWeights, tag string, inclSup bool, minCosine *float32, expl map[string]map[string]any, now float64) []scoredCand {
 	cw, lw, rw, iw := w.Cosine, w.Lexical, w.Recency, w.Importance
 	anyLex := false
 	for _, b := range bm25 {
@@ -300,6 +300,23 @@ func (s *MemoryStore) scoreWeighted(cands []cand, bm25 []float32, w HybridWeight
 		}
 	}
 
+	if w.Entity > 0 {
+		mems := make([]Memory, len(out))
+		for i, sc := range out {
+			mems[i] = sc.mem
+		}
+		for i, o := range s.entityOverlap(query, mems) {
+			out[i].score += w.Entity * float32(o.Share)
+			if e := expl[out[i].mem.ID]; e != nil {
+				e["entity"], e["entities"] = round4(float32(o.Share)), o.Names
+				if wm, ok := e["weights"].(map[string]any); ok {
+					wm["entity"] = round4(w.Entity)
+				}
+				e["score"] = round4(out[i].score)
+			}
+		}
+	}
+
 	sort.SliceStable(out, func(i, j int) bool { return out[i].score > out[j].score })
 	return out
 }
@@ -307,11 +324,11 @@ func (s *MemoryStore) scoreWeighted(cands []cand, bm25 []float32, w HybridWeight
 // scoreRRF fuses the four hybrid signals by Reciprocal Rank Fusion: each signal
 // ranks the pool independently and the fused score is Σ wt/(rrfK+rank). Scale-
 // free — immune to the cosine-vs-BM25 magnitude mismatch of the weighted blend.
-func (s *MemoryStore) scoreRRF(cands []cand, bm25 []float32, w HybridWeights, tag string, inclSup bool, minCosine *float32, expl map[string]map[string]any, now float64, rrfK int) []scoredCand {
+func (s *MemoryStore) scoreRRF(query string, cands []cand, bm25 []float32, w HybridWeights, tag string, inclSup bool, minCosine *float32, expl map[string]map[string]any, now float64, rrfK int) []scoredCand {
 	type rrfRow struct {
-		mem                                         Memory
-		emb                                         []float32
-		cosine, lexical, recency, importance, graph float32
+		mem                                                 Memory
+		emb                                                 []float32
+		cosine, lexical, recency, importance, graph, entity float32
 	}
 	var rows []rrfRow
 	for i, c := range cands {
@@ -366,6 +383,22 @@ func (s *MemoryStore) scoreRRF(cands []cand, bm25 []float32, w HybridWeights, ta
 					val  func(rrfRow) float32
 				}{"graph", w.Graph, func(r rrfRow) float32 { return r.graph }})
 			}
+		}
+	}
+	if w.Entity > 0 {
+		mems := make([]Memory, n)
+		for i, r := range rows {
+			mems[i] = r.mem
+		}
+		if overlap := s.entityOverlap(query, mems); len(overlap) > 0 {
+			for i, o := range overlap {
+				rows[i].entity = float32(o.Share)
+			}
+			signals = append(signals, struct {
+				name string
+				wt   float32
+				val  func(rrfRow) float32
+			}{"entity", w.Entity, func(r rrfRow) float32 { return r.entity }})
 		}
 	}
 	ranks := map[string][]int{}

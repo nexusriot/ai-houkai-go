@@ -69,7 +69,12 @@ func TestFailedImportOverwritePreservesOriginal(t *testing.T) {
 			}
 			entriesBefore, _ := s.Journal().Read(ReadOpts{})
 			sum, err := s.Import(ctx, path, ImportOpts{OnConflict: ImportOverwrite})
-			if err != nil || len(sum.Errors) != 1 || sum.Overwritten != 0 {
+			if failure == "provider" {
+				// An outage would fail every row alike, so it ends the import.
+				if err == nil || len(sum.Errors) != 0 || sum.Overwritten != 0 {
+					t.Fatalf("outage did not stop the import: %+v, %v", sum, err)
+				}
+			} else if err != nil || len(sum.Errors) != 1 || sum.Overwritten != 0 {
 				t.Fatalf("unexpected import result: %+v, %v", sum, err)
 			}
 			after, err := s.GetByID(ctx, m.ID)

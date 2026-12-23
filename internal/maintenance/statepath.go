@@ -1,11 +1,10 @@
 package maintenance
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
-	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/nexusriot/ai-houkai-go/internal/sidecar"
 )
 
 // StatePathFor derives the per-store state file from the configured
@@ -22,13 +21,11 @@ func StatePathFor(statePath, storePath, collection string) string {
 	if statePath == "" {
 		return statePath
 	}
-	p := expandUser(statePath)
+	p := sidecar.ExpandUser(statePath)
 	if storePath == "" || collection == "" {
 		return p
 	}
-	ident := realPath(expandUser(storePath)) + "\n" + collection
-	sum := sha256.Sum256([]byte(ident))
-	key := hex.EncodeToString(sum[:])[:12]
+	key := sidecar.SharedKey(storePath, collection)
 	dir, name := filepath.Split(p)
 	stem, suffix := pySplitSuffix(name)
 	if suffix == "" {
@@ -46,43 +43,4 @@ func pySplitSuffix(name string) (stem, suffix string) {
 		return name, ""
 	}
 	return name[:i], name[i:]
-}
-
-func expandUser(p string) string {
-	if p == "~" || strings.HasPrefix(p, "~/") {
-		if home, err := os.UserHomeDir(); err == nil {
-			return filepath.Join(home, strings.TrimPrefix(p, "~"))
-		}
-	}
-	return p
-}
-
-// realPath mirrors Python's os.path.realpath (non-strict): absolute, with
-// symlinks resolved for the longest existing prefix and the remainder joined
-// on lexically.
-func realPath(p string) string {
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		return p
-	}
-	rest := ""
-	cur := abs
-	for {
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-			if rest == "" {
-				return resolved
-			}
-			return filepath.Join(resolved, rest)
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return abs
-		}
-		if rest == "" {
-			rest = filepath.Base(cur)
-		} else {
-			rest = filepath.Join(filepath.Base(cur), rest)
-		}
-		cur = parent
-	}
 }

@@ -93,17 +93,18 @@ const (
 	ConsolidateHard ConsolidateMode = "hard"
 )
 
-// ConsolidateModeFromString maps a user string (including "" and legacy bool
-// spellings) to a ConsolidateMode. Unknown values fall back to none.
-func ConsolidateModeFromString(s string) ConsolidateMode {
+// ParseConsolidateMode maps a user string (including "" and legacy bool
+// spellings) to a ConsolidateMode.
+func ParseConsolidateMode(s string) (ConsolidateMode, error) {
 	switch s {
+	case "", "none", "false", "0", "no":
+		return ConsolidateNone, nil
 	case "soft", "true", "1", "yes":
-		return ConsolidateSoft
+		return ConsolidateSoft, nil
 	case "hard":
-		return ConsolidateHard
-	default:
-		return ConsolidateNone
+		return ConsolidateHard, nil
 	}
+	return ConsolidateNone, fmt.Errorf("unknown consolidate mode %q: use none, soft or hard", s)
 }
 
 // actorScoped is implemented by *memory.MemoryStore. We optionally use it
@@ -149,6 +150,10 @@ func (e *Engine) Clusters(ctx context.Context) ([][]memory.Memory, error) {
 		if !e.eligibleType(m.Type) || m.SupersededBy != "" {
 			continue
 		}
+		// A summary of facts would lose what makes them facts.
+		if m.IsFact() || hasTag(m.Tags, memory.FactTag) {
+			continue
+		}
 		// An expired memory is on its way out — hidden from recall/list and
 		// waiting for PurgeExpired to reclaim it. Folding it in would copy its
 		// text into a fresh summary that has no TTL of its own, so a deliberate
@@ -156,6 +161,10 @@ func (e *Engine) Clusters(ctx context.Context) ([][]memory.Memory, error) {
 		// trust inheritance below: a summary must not grant its sources more
 		// reach than they had.
 		if m.ExpiresAt > 0 && m.ExpiresAt <= now {
+			continue
+		}
+		// What is no longer true, or not yet, must not be restated as if it was.
+		if !memory.IsValidAt(m, now) {
 			continue
 		}
 		// A memory already at the deepest allowed tier must not be folded into
@@ -284,6 +293,15 @@ func (e *Engine) Reflect(ctx context.Context, dryRun bool, consolidate Consolida
 			trust = memory.WorstTrust(trust, m.Trust)
 		}
 
+		// The summary repeats its sources' text, so it lives no longer than the
+		// shortest-lived of them.
+		var expiresAt float64
+		for _, m := range cluster {
+			if m.ExpiresAt > 0 && (expiresAt == 0 || m.ExpiresAt < expiresAt) {
+				expiresAt = m.ExpiresAt
+			}
+		}
+
 		// A consolidated summary takes over its sources' standing-instruction
 		// slot: soft consolidate supersedes them (and a superseded row leaves
 		// the working set), hard consolidate deletes them outright — either way
@@ -310,6 +328,7 @@ func (e *Engine) Reflect(ctx context.Context, dryRun bool, consolidate Consolida
 				Trust:      trust,
 				Pinned:     pinned,
 				CreatedAt:  float64(time.Now().Unix()),
+				ExpiresAt:  expiresAt,
 			})
 			continue
 		}
@@ -321,6 +340,7 @@ func (e *Engine) Reflect(ctx context.Context, dryRun bool, consolidate Consolida
 			Source:     "reflection",
 			Trust:      trust,
 			Pinned:     pinned,
+			ExpiresAt:  &expiresAt,
 		})
 		if err != nil {
 			return created, err
@@ -329,17 +349,74 @@ func (e *Engine) Reflect(ctx context.Context, dryRun bool, consolidate Consolida
 
 		switch consolidate {
 		case ConsolidateHard:
-			for _, src := range cluster {
-				_, _ = e.store.Forget(ctx, src.ID)
+			// A permanent source outlives a summary with a TTL: deleting it
+			// would lose it for good when the summary expires.
+			gone := cluster[:0:0]
+			for _, m := range cluster {
+				if expiresAt == 0 || m.ExpiresAt > 0 {
+					gone = append(gone, m)
+				}
 			}
+			e.forget(ctx, gone)
 		case ConsolidateSoft:
-			for _, src := range cluster {
-				_ = e.store.Supersede(ctx, src.ID, newMem.ID)
-				_ = e.store.Link(ctx, newMem.ID, src.ID, memory.RelDerivedFrom)
+			if err := e.supersede(ctx, cluster, newMem.ID); err != nil {
+				return created, err
 			}
 		}
 	}
 	return created, nil
+}
+
+// batchSuperseder replaces several memories by one in a single step.
+type batchSuperseder interface {
+	SupersedeMany(ctx context.Context, oldIDs []string, newID string, derived bool) error
+}
+
+// batchForgetter deletes several memories in a single step.
+type batchForgetter interface {
+	ForgetMany(ctx context.Context, ids []string) (int, error)
+}
+
+func (e *Engine) forget(ctx context.Context, cluster []memory.Memory) {
+	if s, ok := e.store.(batchForgetter); ok {
+		_, _ = s.ForgetMany(ctx, idsOf(cluster))
+		return
+	}
+	for _, src := range cluster {
+		_, _ = e.store.Forget(ctx, src.ID)
+	}
+}
+
+func idsOf(mems []memory.Memory) []string {
+	ids := make([]string, len(mems))
+	for i, m := range mems {
+		ids[i] = m.ID
+	}
+	return ids
+}
+
+func (e *Engine) supersede(ctx context.Context, cluster []memory.Memory, newID string) error {
+	if s, ok := e.store.(batchSuperseder); ok {
+		return s.SupersedeMany(ctx, idsOf(cluster), newID, true)
+	}
+	for _, src := range cluster {
+		if err := e.store.Supersede(ctx, src.ID, newID); err != nil {
+			return err
+		}
+		if err := e.store.Link(ctx, newID, src.ID, memory.RelDerivedFrom); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func hasTag(tags []string, want string) bool {
+	for _, t := range tags {
+		if t == want {
+			return true
+		}
+	}
+	return false
 }
 
 func defaultSummarizer(_ context.Context, ms []memory.Memory) (string, error) {

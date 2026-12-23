@@ -7,6 +7,7 @@
 //	AI_HOUKAI_HTTP_HOST    bind address             (default 127.0.0.1)
 //	AI_HOUKAI_HTTP_PORT    bind port                (default 8077)
 //	AI_HOUKAI_HTTP_TOKEN   optional bearer token
+//	AI_HOUKAI_READ_ONLY    1 refuses every change
 package main
 
 import (
@@ -20,6 +21,7 @@ import (
 
 	"github.com/nexusriot/ai-houkai-go/internal/cli"
 	"github.com/nexusriot/ai-houkai-go/internal/embed"
+	"github.com/nexusriot/ai-houkai-go/internal/hooks"
 	"github.com/nexusriot/ai-houkai-go/internal/httpserver"
 	"github.com/nexusriot/ai-houkai-go/internal/memory"
 	"github.com/nexusriot/ai-houkai-go/internal/vector"
@@ -28,6 +30,10 @@ import (
 func main() {
 	// Same resolution chain as the CLI/MCP: defaults → /etc → user → env.
 	cfg := cli.ResolveConfig("", "")
+	hookCfg, err := hooks.LoadConfig()
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	var embedder embed.Embedder
 	switch cfg.EmbedProvider {
@@ -81,7 +87,7 @@ func main() {
 	defer stop()
 
 	srv := httpserver.New(store, cfg.StorePath, cfg.Collection, token)
-	if err := srv.ListenAndServe(ctx, host, port); err != nil {
+	if err := srv.Serve(ctx, host, port, hookCfg); err != nil {
 		log.Fatalf("http server: %v", err)
 	}
 }

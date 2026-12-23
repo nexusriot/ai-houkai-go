@@ -41,7 +41,8 @@ type actorScoped interface {
 // implementation. *memory.MemoryStore satisfies it, so real pruning is always
 // recoverable.
 type trashable interface {
-	Trash(ctx context.Context, memoryID string) (bool, error)
+	// TrashMany returns the ids that were there and are now in the trash.
+	TrashMany(ctx context.Context, ids []string) ([]string, error)
 }
 
 func New(store Storable, decayRate, minScore float32, protectTypes []memory.MemoryType, frequencyWeight float32) *Engine {
@@ -100,28 +101,37 @@ func (e *Engine) Prune(ctx context.Context, dryRun bool) ([]memory.Memory, error
 			defer as.AsActor("decay")()
 		}
 	}
-	bin, recoverable := e.store.(trashable)
 	now := time.Now()
-	var pruned []memory.Memory
+	var doomed []memory.Memory
+	var ids []string
 	for _, m := range mems {
-		if e.isProtected(m) {
-			continue
+		if !e.isProtected(m) && e.scoreAt(m, now) < e.MinScore {
+			doomed, ids = append(doomed, m), append(ids, m.ID)
 		}
-		if e.scoreAt(m, now) < e.MinScore {
-			if !dryRun {
-				// Only report what actually left. A row can vanish between the
-				// listing and here, and this slice is both the caller's audit
-				// trail and what the scheduler adds to its cumulative total.
-				var removed bool
-				if recoverable {
-					removed, _ = bin.Trash(ctx, m.ID)
-				} else {
-					removed, _ = e.store.Forget(ctx, m.ID)
-				}
-				if !removed {
-					continue
-				}
-			}
+	}
+	if dryRun || len(doomed) == 0 {
+		return doomed, nil
+	}
+	// Only report what actually left. A row can vanish between the listing and
+	// here, and this slice is both the caller's audit trail and what the
+	// scheduler adds to its cumulative total.
+	gone := map[string]bool{}
+	if bin, ok := e.store.(trashable); ok {
+		trashed, err := bin.TrashMany(ctx, ids)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range trashed {
+			gone[id] = true
+		}
+	} else {
+		for _, id := range ids {
+			gone[id], _ = e.store.Forget(ctx, id)
+		}
+	}
+	var pruned []memory.Memory
+	for _, m := range doomed {
+		if gone[m.ID] {
 			pruned = append(pruned, m)
 		}
 	}
@@ -129,6 +139,11 @@ func (e *Engine) Prune(ctx context.Context, dryRun bool) ([]memory.Memory, error
 }
 
 func (e *Engine) isProtected(m memory.Memory) bool {
+	// A closed fact is never recalled again by design, yet the timeline and
+	// as-of queries depend on it. Only Forget ends one.
+	if m.IsFact() {
+		return true
+	}
 	// A pinned memory is a standing instruction: decay must not reach it
 	// however stale it looks. Without this the only way to protect one is to
 	// inflate its importance, which distorts every search it appears in.

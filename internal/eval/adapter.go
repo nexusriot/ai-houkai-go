@@ -2,10 +2,6 @@ package eval
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
-	"os"
-	"strings"
 
 	"github.com/nexusriot/ai-houkai-go/internal/memory"
 )
@@ -21,28 +17,7 @@ type StoreAdapter struct{ Store *memory.MemoryStore }
 // perturb access-count or recency, or the second run of the same gold set
 // would score differently from the first.
 func (a StoreAdapter) Recall(ctx context.Context, query string, k int, o RecallOpts) ([]Hit, error) {
-	opts := memory.RecallOpts{
-		Mode:           memory.RecallMode(o.Mode),
-		Fusion:         memory.FusionMode(o.Fusion),
-		Diversity:      o.Diversity,
-		DedupThreshold: o.DedupThreshold,
-		MinCosine:      o.MinCosine,
-		NoTouch:        true,
-	}
-	if o.Graph != nil {
-		// Start from the defaults: a bare Graph would leave the core weights
-		// zeroed and Recall rejects that.
-		w := memory.DefaultWeights()
-		w.Graph = *o.Graph
-		opts.Weights = w
-	}
-	if o.ExpandRerank {
-		opts.Expand = &memory.ExpandSpec{
-			Rels:  []string{"refines", "example_of"},
-			Depth: 1, Cap: 5, Score: 0.70, Decay: 1.0, Rerank: true,
-		}
-	}
-	res, err := a.Store.Recall(ctx, query, k, opts)
+	res, err := a.Store.Recall(ctx, query, k, storeOpts(o))
 	if err != nil {
 		return nil, err
 	}
@@ -53,34 +28,36 @@ func (a StoreAdapter) Recall(ctx context.Context, query string, k int, o RecallO
 	return hits, nil
 }
 
-// LoadGoldset parses a JSONL gold set — one case per line. Blank lines and
-// lines starting with '#' are skipped. Byte-compatible with the Python CLI's
-// format so one gold set serves both ports.
-func LoadGoldset(path string) ([]Case, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
+// storeOpts translates the harness's options into the store's.
+func storeOpts(o RecallOpts) memory.RecallOpts {
+	opts := memory.RecallOpts{
+		Mode:           memory.RecallMode(o.Mode),
+		Fusion:         memory.FusionMode(o.Fusion),
+		Diversity:      o.Diversity,
+		DedupThreshold: o.DedupThreshold,
+		MinCosine:      o.MinCosine,
+		Type:           memory.MemoryType(o.Type),
+		Tag:            o.Tag,
+		Source:         o.Source,
+		NoTouch:        true,
 	}
-	var cases []Case
-	for i, line := range strings.Split(string(raw), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
+	if o.Graph != nil || o.Entity != nil {
+		// Start from the defaults: a bare Graph would leave the core weights
+		// zeroed and Recall rejects that.
+		w := memory.DefaultWeights()
+		if o.Graph != nil {
+			w.Graph = *o.Graph
 		}
-		var c Case
-		if err := json.Unmarshal([]byte(trimmed), &c); err != nil {
-			return nil, fmt.Errorf("%s:%d: invalid JSON — %w", path, i+1, err)
+		if o.Entity != nil {
+			w.Entity = *o.Entity
 		}
-		if c.Query == "" {
-			return nil, fmt.Errorf("%s:%d: missing 'query'", path, i+1)
-		}
-		if len(c.RelevantIDs) == 0 {
-			return nil, fmt.Errorf("%s:%d: 'relevant_ids' must be a non-empty list", path, i+1)
-		}
-		cases = append(cases, c)
+		opts.Weights = w
 	}
-	if len(cases) == 0 {
-		return nil, fmt.Errorf("%s: no evaluation cases found", path)
+	if o.ExpandRerank {
+		opts.Expand = &memory.ExpandSpec{
+			Rels:  []string{"refines", "example_of"},
+			Depth: 1, Cap: 5, Score: 0.70, Decay: 1.0, Rerank: true,
+		}
 	}
-	return cases, nil
+	return opts
 }

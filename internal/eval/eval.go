@@ -11,9 +11,14 @@ package eval
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"sort"
+	"time"
 )
+
+// MaxGrade is the highest relevance a judgment may give an id.
+const MaxGrade = 3
 
 // Recaller is the subset of MemoryStore that Evaluate needs. Keeping it an
 // interface lets tests score a canned ranking without a live store.
@@ -31,6 +36,12 @@ type RecallOpts struct {
 	DedupThreshold *float32
 	MinCosine      *float32
 	ExpandRerank   bool
+	// Entity is the shared-name weight (hybrid only).
+	Entity *float32
+	// Type, Tag and Source filter the recalled memories.
+	Type   string
+	Tag    string
+	Source string
 }
 
 // Hit is one ranked result; only the id matters for ranking metrics.
@@ -136,17 +147,95 @@ func NDCGAtK(retrieved []string, relevant []string, k int) float64 {
 	return DCGAtK(retrieved, relevant, k) / idcg
 }
 
-// Case is one query with its known-relevant memory ids. K and Mode are zero /
-// empty by default so they fall back to Evaluate's defaults; set them per case
-// only to override.
-type Case struct {
-	Query       string   `json:"query"`
-	RelevantIDs []string `json:"relevant_ids"`
-	K           int      `json:"k,omitempty"`
-	Mode        string   `json:"mode,omitempty"`
+// GradedNDCGAtK is normalised DCG@k with graded relevance (gain 2^grade - 1),
+// in [0, 1]. With every grade equal to 1 it is exactly NDCGAtK.
+func GradedNDCGAtK(retrieved []string, judgments map[string]int, k int) float64 {
+	gain := func(grade, rank int) float64 {
+		return (math.Exp2(float64(grade)) - 1) / math.Log2(float64(rank+1))
+	}
+	seen := map[string]bool{}
+	dcg := 0.0
+	for i, id := range head(retrieved, k) {
+		if !seen[id] {
+			seen[id] = true
+			dcg += gain(judgments[id], i+1)
+		}
+	}
+	grades := make([]int, 0, len(judgments))
+	for _, g := range judgments {
+		grades = append(grades, g)
+	}
+	sort.Sort(sort.Reverse(sort.IntSlice(grades)))
+	idcg := 0.0
+	for i, g := range grades {
+		if i >= k {
+			break
+		}
+		idcg += gain(g, i+1)
+	}
+	if idcg == 0 {
+		return 0
+	}
+	return dcg / idcg
 }
 
-// CaseResult is the per-case breakdown.
+// Case is one query and what the right answer to it is: RelevantIDs (binary
+// relevance), Judgments (graded 0..MaxGrade; 1 or higher counts as relevant),
+// or ExpectNoResults (the correct answer is an empty list).
+//
+// K and Mode are zero / empty by default so they fall back to Evaluate's
+// defaults; set them per case only to override. The filters below them win
+// over the run's own.
+type Case struct {
+	Query           string         `json:"query"`
+	RelevantIDs     []string       `json:"relevant_ids,omitempty"`
+	K               int            `json:"k,omitempty"`
+	Mode            string         `json:"mode,omitempty"`
+	Judgments       map[string]int `json:"judgments,omitempty"`
+	ExpectNoResults bool           `json:"expect_no_results,omitempty"`
+	Tags            []string       `json:"tags,omitempty"`
+
+	MinCosine *float32 `json:"min_cosine,omitempty"`
+	Type      string   `json:"type,omitempty"`
+	Tag       string   `json:"tag,omitempty"`
+	Source    string   `json:"source,omitempty"`
+}
+
+// Relevant returns the ids that count as relevant for the binary metrics.
+func (c Case) Relevant() []string {
+	if c.Judgments == nil {
+		return c.RelevantIDs
+	}
+	ids := make([]string, 0, len(c.Judgments))
+	for id, grade := range c.Judgments {
+		if grade >= 1 {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// recallOpts overlays the case's own filters on the run's options.
+func (c Case) recallOpts(run RecallOpts, mode string) RecallOpts {
+	run.Mode = mode
+	if c.MinCosine != nil {
+		run.MinCosine = c.MinCosine
+	}
+	if c.Type != "" {
+		run.Type = c.Type
+	}
+	if c.Tag != "" {
+		run.Tag = c.Tag
+	}
+	if c.Source != "" {
+		run.Source = c.Source
+	}
+	return run
+}
+
+// CaseResult is the per-case breakdown. A case that expects no results has
+// only a verdict (Correct); its ranking metrics are meaningless and stay zero.
 type CaseResult struct {
 	Query        string   `json:"query"`
 	K            int      `json:"k"`
@@ -156,6 +245,25 @@ type CaseResult struct {
 	AP           float64  `json:"ap"`
 	NDCGAtK      float64  `json:"ndcg_at_k"`
 	Retrieved    []string `json:"retrieved"`
+
+	ExpectNoResults bool `json:"-"`
+	Correct         bool `json:"-"`
+}
+
+// MarshalJSON leaves the ranking metrics out of an empty-answer case, where a
+// zero would read as a failed ranking.
+func (r CaseResult) MarshalJSON() ([]byte, error) {
+	if !r.ExpectNoResults {
+		type plain CaseResult
+		return json.Marshal(plain(r))
+	}
+	return json.Marshal(struct {
+		Query           string   `json:"query"`
+		K               int      `json:"k"`
+		ExpectNoResults bool     `json:"expect_no_results"`
+		Correct         bool     `json:"correct"`
+		Retrieved       []string `json:"retrieved"`
+	}{r.Query, r.K, true, r.Correct, r.Retrieved})
 }
 
 // Result is the aggregate over all cases. K is -1 when the cases used mixed k.
@@ -168,6 +276,34 @@ type Result struct {
 	MAP          float64      `json:"map"`
 	NDCGAtK      float64      `json:"ndcg_at_k"`
 	PerCase      []CaseResult `json:"per_case"`
+
+	// HitRateAtK is the share of ranked cases with a relevant hit in the top k.
+	HitRateAtK float64 `json:"hit_rate_at_k"`
+	// NoResultAccuracy is nil when no case expects an empty answer.
+	NoResultAccuracy *float64 `json:"no_result_accuracy"`
+	// LatencyMS holds the p50 and p95 recall latency; empty without cases.
+	LatencyMS map[string]float64 `json:"latency_ms"`
+}
+
+// Metrics returns the scores alone, rounded: what a baseline file stores.
+func (r Result) Metrics() Metrics {
+	round := func(v float64) *float64 {
+		v = math.Round(v*1e6) / 1e6
+		return &v
+	}
+	m := Metrics{
+		"recall_at_k":        round(r.RecallAtK),
+		"precision_at_k":     round(r.PrecisionAtK),
+		"mrr":                round(r.MRR),
+		"map":                round(r.MAP),
+		"ndcg_at_k":          round(r.NDCGAtK),
+		"hit_rate_at_k":      round(r.HitRateAtK),
+		"no_result_accuracy": nil,
+	}
+	if r.NoResultAccuracy != nil {
+		m["no_result_accuracy"] = round(*r.NoResultAccuracy)
+	}
+	return m
 }
 
 // Options configures a run.
@@ -182,6 +318,9 @@ type Options struct {
 // Recall is invoked read-only (the caller's RecallOpts are forwarded with
 // touch disabled by the adapter) so evaluating does not perturb access-count
 // or recency.
+//
+// Cases expecting an empty answer are scored only by NoResultAccuracy; the
+// ranking metrics average over the others.
 func Evaluate(ctx context.Context, store Recaller, cases []Case, opts Options) (Result, error) {
 	if opts.DefaultK == 0 {
 		opts.DefaultK = 5
@@ -191,6 +330,8 @@ func Evaluate(ctx context.Context, store Recaller, cases []Case, opts Options) (
 	}
 
 	var sumRecall, sumPrecision, sumRR, sumAP, sumNDCG float64
+	var ranked, hit, empty, emptyOK int
+	latencies := make([]float64, 0, len(cases))
 	perCase := make([]CaseResult, 0, len(cases))
 	ksUsed := map[int]bool{}
 
@@ -205,28 +346,48 @@ func Evaluate(ctx context.Context, store Recaller, cases []Case, opts Options) (
 		}
 		ksUsed[k] = true
 
-		ro := opts.Recall
-		ro.Mode = mode
-		hits, err := store.Recall(ctx, c.Query, k, ro)
+		started := time.Now()
+		hits, err := store.Recall(ctx, c.Query, k, c.recallOpts(opts.Recall, mode))
 		if err != nil {
 			return Result{}, err
 		}
+		latencies = append(latencies, float64(time.Since(started))/float64(time.Millisecond))
 		ids := make([]string, len(hits))
 		for i, h := range hits {
 			ids[i] = h.ID
 		}
 
+		if c.ExpectNoResults {
+			empty++
+			if len(ids) == 0 {
+				emptyOK++
+			}
+			perCase = append(perCase, CaseResult{Query: c.Query, K: k,
+				ExpectNoResults: true, Correct: len(ids) == 0, Retrieved: ids})
+			continue
+		}
+		ranked++
+		relevant := c.Relevant()
+		ndcg := 0.0
+		if c.Judgments != nil {
+			ndcg = GradedNDCGAtK(ids, c.Judgments, k)
+		} else {
+			ndcg = NDCGAtK(ids, relevant, k)
+		}
 		cr := CaseResult{
 			Query:        c.Query,
 			K:            k,
-			RecallAtK:    RecallAtK(ids, c.RelevantIDs, k),
-			PrecisionAtK: PrecisionAtK(ids, c.RelevantIDs, k),
-			RR:           ReciprocalRank(ids, c.RelevantIDs),
-			AP:           AveragePrecision(ids, c.RelevantIDs),
-			NDCGAtK:      NDCGAtK(ids, c.RelevantIDs, k),
+			RecallAtK:    RecallAtK(ids, relevant, k),
+			PrecisionAtK: PrecisionAtK(ids, relevant, k),
+			RR:           ReciprocalRank(ids, relevant),
+			AP:           AveragePrecision(ids, relevant),
+			NDCGAtK:      ndcg,
 			Retrieved:    ids,
 		}
 		perCase = append(perCase, cr)
+		if cr.RecallAtK > 0 {
+			hit++
+		}
 		sumRecall += cr.RecallAtK
 		sumPrecision += cr.PrecisionAtK
 		sumRR += cr.RR
@@ -234,10 +395,14 @@ func Evaluate(ctx context.Context, store Recaller, cases []Case, opts Options) (
 		sumNDCG += cr.NDCGAtK
 	}
 
-	n := len(cases)
-	denom := float64(n)
-	if n == 0 {
+	denom := float64(ranked)
+	if ranked == 0 {
 		denom = 1
+	}
+	var noResultAccuracy *float64
+	if empty > 0 {
+		v := float64(emptyOK) / float64(empty)
+		noResultAccuracy = &v
 	}
 	// Label the result with the k actually used when uniform, else -1 ("mixed").
 	resultK := -1
@@ -251,14 +416,33 @@ func Evaluate(ctx context.Context, store Recaller, cases []Case, opts Options) (
 	}
 
 	return Result{
-		N: n, K: resultK,
+		N: len(cases), K: resultK,
 		RecallAtK:    sumRecall / denom,
 		PrecisionAtK: sumPrecision / denom,
 		MRR:          sumRR / denom,
 		MAP:          sumAP / denom,
 		NDCGAtK:      sumNDCG / denom,
 		PerCase:      perCase,
+
+		HitRateAtK:       float64(hit) / denom,
+		NoResultAccuracy: noResultAccuracy,
+		LatencyMS:        latencySummary(latencies),
 	}, nil
+}
+
+// latencySummary picks the nearest-rank p50 and p95, rounding half to even as
+// Python's round does.
+func latencySummary(ms []float64) map[string]float64 {
+	out := map[string]float64{}
+	if len(ms) == 0 {
+		return out
+	}
+	sort.Float64s(ms)
+	for name, p := range map[string]float64{"p50": 0.5, "p95": 0.95} {
+		v := ms[int(math.RoundToEven(p*float64(len(ms)-1)))]
+		out[name] = math.Round(v*1000) / 1000
+	}
+	return out
 }
 
 func toSet(items []string) map[string]bool {

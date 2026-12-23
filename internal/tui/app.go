@@ -116,7 +116,8 @@ func (m *Model) selectedMemory() (memory.Memory, bool) {
 
 func (m *Model) updateDetail() {
 	if mem, ok := m.selectedMemory(); ok {
-		m.detail.SetContent(DetailText(mem))
+		// The viewport cuts long lines off instead of wrapping them.
+		m.detail.SetContent(lipgloss.NewStyle().Width(m.detail.Width).Render(DetailText(mem)))
 		m.detail.GotoTop()
 	} else {
 		m.detail.SetContent("nothing here")
@@ -153,11 +154,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 		m.layout()
+		m.updateDetail()
 		return m, nil
 
 	case tea.KeyMsg:
 		if m.searching {
 			switch msg.String() {
+			case "ctrl+c":
+				return m, tea.Quit
 			case "esc":
 				m.searching = false
 				m.search.SetValue("")

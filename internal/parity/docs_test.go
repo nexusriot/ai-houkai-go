@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-// TestDesignTestInventoryIsCurrent holds DESIGN.md's "N test files / M test
+// TestDesignTestInventoryIsCurrent holds docs/DESIGN.md's "N test files / M test
 // functions across P packages" line to what is actually on disk.
 //
 // It is here rather than in a package of its own because this is the same job
@@ -20,16 +20,16 @@ import (
 // re-derived it.
 func TestDesignTestInventoryIsCurrent(t *testing.T) {
 	root := filepath.Join("..", "..")
-	design, err := os.ReadFile(filepath.Join(root, "DESIGN.md"))
+	design, err := os.ReadFile(filepath.Join(root, "docs", "DESIGN.md"))
 	if err != nil {
-		t.Fatalf("read DESIGN.md: %v", err)
+		t.Fatalf("read docs/DESIGN.md: %v", err)
 	}
 
 	claim := regexp.MustCompile(
 		`(\d+) test files / (\d+) test functions across (\d+) packages`)
 	m := claim.FindStringSubmatch(string(design))
 	if m == nil {
-		t.Fatal("DESIGN.md no longer states its test inventory " +
+		t.Fatal("docs/DESIGN.md no longer states its test inventory " +
 			`("N test files / M test functions across P packages")`)
 	}
 
@@ -62,7 +62,7 @@ func TestDesignTestInventoryIsCurrent(t *testing.T) {
 		{"packages", m[3], len(pkgs)},
 	} {
 		if n, _ := strconv.Atoi(want.stated); n != want.actual {
-			t.Errorf("DESIGN.md claims %s %s, actual %d — update the "+
+			t.Errorf("docs/DESIGN.md claims %s %s, actual %d — update the "+
 				"\"Testing strategy\" line", want.stated, want.label, want.actual)
 		}
 	}
@@ -83,7 +83,7 @@ func TestDocumentedSurfaceSizesMatchParity(t *testing.T) {
 	routeClaim := regexp.MustCompile(
 		`(?:(\d+)\s*HTTP\s+routes?\b|HTTP\s+routes?\s*\((\d+)\))`)
 
-	for _, name := range []string{"README.md", "DESIGN.md"} {
+	for _, name := range []string{"README.md", "docs/DESIGN.md"} {
 		path := filepath.Join("..", "..", name)
 		raw, err := os.ReadFile(path)
 		if err != nil {

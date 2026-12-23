@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"sync/atomic"
 )
 
 // OpenAIEmbedder calls the OpenAI embeddings API.
@@ -14,7 +15,7 @@ type OpenAIEmbedder struct {
 	APIKey  string
 	Model   string
 	BaseURL string
-	dim     int
+	dim     atomic.Int64 // requests may run at once
 	client  *http.Client
 }
 
@@ -35,7 +36,7 @@ func NewOpenAICompatible(apiKey, model, baseURL string) *OpenAIEmbedder {
 	}
 }
 
-func (o *OpenAIEmbedder) Dim() int { return o.dim }
+func (o *OpenAIEmbedder) Dim() int { return int(o.dim.Load()) }
 
 func (o *OpenAIEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
 	type req struct {
@@ -65,7 +66,7 @@ func (o *OpenAIEmbedder) Embed(ctx context.Context, texts []string) ([][]float32
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("openai embed: HTTP %d", res.StatusCode)
+		return nil, httpError("openai", res)
 	}
 
 	var r resp
@@ -88,8 +89,11 @@ func (o *OpenAIEmbedder) Embed(ctx context.Context, texts []string) ([][]float32
 	for i, d := range r.Data {
 		out[i] = d.Embedding
 	}
-	if len(out) > 0 && o.dim == 0 {
-		o.dim = len(out[0])
+	if err := checkVectors("openai", out); err != nil {
+		return nil, err
+	}
+	if len(out) > 0 {
+		o.dim.CompareAndSwap(0, int64(len(out[0])))
 	}
 	return out, nil
 }

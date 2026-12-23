@@ -2,7 +2,9 @@ package cli
 
 import (
 	"fmt"
+	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -28,10 +30,11 @@ func (d *ImportanceDefault) UnmarshalTOML(v any) error {
 			return nil
 		}
 		return fmt.Errorf("default_importance must be a float or \"auto\", got %q", x)
+	// A number in a later file overrides "auto" from an earlier one.
 	case float64:
-		d.Value = float32(x)
+		*d = ImportanceDefault{Value: float32(x)}
 	case int64:
-		d.Value = float32(x)
+		*d = ImportanceDefault{Value: float32(x)}
 	default:
 		return fmt.Errorf("default_importance must be a float or \"auto\", got %T", v)
 	}
@@ -55,17 +58,22 @@ type Config struct {
 	DOModel           string            `toml:"do_model"`
 	EmbedDim          int               `toml:"embed_dim"`
 	Maintenance       MaintenanceConfig `toml:"maintenance"`
+	// AutoEntities records the names found in every stored text.
+	AutoEntities bool `toml:"auto_entities"`
 }
 
 // MaintenanceConfig holds the [maintenance] config block.
 type MaintenanceConfig struct {
-	Decay        MaintenanceDecayConfig `toml:"decay"`
-	IntervalSecs int                    `toml:"interval_secs"` // tick cadence, default 3600
-	Reflect      bool                   `toml:"reflect"`       // run reflection each tick
-	Consolidate  bool                   `toml:"consolidate"`   // soft-consolidate on reflection
-	StatePath    string                 `toml:"state_path"`    // default: <store-dir>/maintenance_state.json
-	PidPath      string                 `toml:"pid_path"`      // default: <store-dir>/maintenance.pid
-	LogPath      string                 `toml:"log_path"`      // default: <store-dir>/maintenance.log
+	Decay    MaintenanceDecayConfig `toml:"decay"`
+	Autolink struct {
+		Apply bool `toml:"apply"`
+	} `toml:"autolink"`
+	IntervalSecs int    `toml:"interval_secs"` // tick cadence, default 3600
+	Reflect      bool   `toml:"reflect"`       // run reflection each tick
+	Consolidate  bool   `toml:"consolidate"`   // soft-consolidate on reflection
+	StatePath    string `toml:"state_path"`    // default: <store-dir>/maintenance_state.json
+	PidPath      string `toml:"pid_path"`      // default: <store-dir>/maintenance.pid
+	LogPath      string `toml:"log_path"`      // default: <store-dir>/maintenance.log
 
 	// Schedule gates, in seconds since the job's last recorded run (mirrors
 	// Python's decay_every / reflect_every). A tick only runs a job when its
@@ -97,6 +105,8 @@ func (c Config) MaintPaths() (statePath, pidPath, logPath string) {
 	if pidPath == "" {
 		pidPath = filepath.Join(dir, "maintenance.pid")
 	}
+	// One daemon per store and collection, as with the state.
+	pidPath = maintenance.StatePathFor(pidPath, c.StorePath, c.Collection)
 	logPath = c.Maintenance.LogPath
 	if logPath == "" {
 		logPath = filepath.Join(dir, "maintenance.log")
@@ -135,7 +145,10 @@ func defaultConfig() Config {
 				ProtectTypes:    []string{"procedural"},
 				FrequencyWeight: 0.0,
 			},
-			IntervalSecs:     3600,
+			IntervalSecs: 3600,
+			// Without it every scheduled reflection summarises the same clusters
+			// again, paying the model each time.
+			Consolidate:      true,
 			DecayEverySecs:   86_400,  // 24h, matching Python's decay_every
 			ReflectEverySecs: 604_800, // 7d, matching Python's reflect_every
 			PurgeEverySecs:   86_400,  // 24h, matching Python's purge_every
@@ -176,7 +189,10 @@ func ResolveConfig(storePath, collection string) Config {
 		if err != nil {
 			continue
 		}
-		_ = toml.Unmarshal(data, &cfg)
+		if err := toml.Unmarshal(data, &cfg); err != nil {
+			// Not fatal, but unsaid it would quietly mean another store.
+			log.Printf("ai-houkai: %s is not read in full: %v", p, err)
+		}
 	}
 
 	// TOML cannot tell "absent" from "0", so an explicit `embed_dim = 0` lands
@@ -243,6 +259,18 @@ func expandHome(path string) string {
 		return path
 	}
 	return filepath.Join(home, strings.TrimPrefix(path, "~"))
+}
+
+// editorArgs splits an editor setting like "code --wait" into a command line; a
+// setting that names a program as a whole may contain spaces.
+func editorArgs(editor string) []string {
+	if _, err := exec.LookPath(editor); err == nil {
+		return []string{editor}
+	}
+	if words := strings.Fields(editor); len(words) > 0 {
+		return words
+	}
+	return []string{editor}
 }
 
 func editorCmd(cfg Config) string {

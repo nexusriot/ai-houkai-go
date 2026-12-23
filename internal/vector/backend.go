@@ -16,6 +16,12 @@ type Hit struct {
 	Similarity float32
 }
 
+// MetadataPatch is the metadata to change on one item.
+type MetadataPatch struct {
+	ID   string
+	Meta map[string]string
+}
+
 // Backend abstracts the vector database.
 type Backend interface {
 	// Add upserts one or more items.
@@ -27,9 +33,7 @@ type Backend interface {
 	// All returns every item (used by ReflectionEngine for clustering).
 	All(ctx context.Context) ([]Item, error)
 	// SearchDocuments returns up to limit items whose document text contains
-	// substr. Backed by the store's own content predicate (chromem-go's
-	// $contains / Chroma's where_document), so the scan happens inside the
-	// store rather than by loading every row into Go.
+	// substr, ignoring case and apostrophes.
 	SearchDocuments(ctx context.Context, substr string, limit int) ([]Item, error)
 	// SearchMetadata returns up to limit items whose metadata matches every
 	// key/value in where (exact match — chromem-go's Where has no range
@@ -40,6 +44,10 @@ type Backend interface {
 	SearchMetadata(ctx context.Context, where map[string]string, limit int) ([]Item, error)
 	// UpdateMetadata patches the metadata of an existing item.
 	UpdateMetadata(ctx context.Context, id string, meta map[string]string) error
+	// UpdateMetadataMany is UpdateMetadata for several items in one locked
+	// step, in order. It stops at the first that fails and returns how many
+	// were written before it.
+	UpdateMetadataMany(ctx context.Context, patches []MetadataPatch) (int, error)
 	// Delete removes items by ID.
 	Delete(ctx context.Context, ids []string) error
 	// Count returns the total number of stored items.

@@ -10,6 +10,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
+	"github.com/nexusriot/ai-houkai-go/internal/capabilities"
 	"github.com/nexusriot/ai-houkai-go/internal/eval"
 	"github.com/nexusriot/ai-houkai-go/internal/maintenance"
 	"github.com/nexusriot/ai-houkai-go/internal/memory"
@@ -18,24 +19,24 @@ import (
 	"github.com/nexusriot/ai-houkai-go/internal/version"
 )
 
-// New wires up the MCP server with all 41 tools.
-func New(store *memory.MemoryStore, path, collection string) *server.MCPServer {
+// New wires up the MCP server with all 55 tools.
+func New(store *memory.MemoryStore, path, collection string, opts ...Option) *server.MCPServer {
 	// mcp-go's stdio transport serves tools/call through a worker pool, so a
 	// client that pipelines tool calls executes handlers concurrently — over a
 	// MemoryStore with no store-level lock. Serialise every tool call, exactly
 	// as the HTTP server's storeMu does for its handlers: Recall's
 	// access-count bump, Link, and Supersede are read-modify-write, and
 	// concurrent handlers would clobber each other's metadata writes.
-	var storeMu sync.Mutex
-	s := server.NewMCPServer("ai-houkai", version.Version,
+	o := &options{profile: capabilities.ProfileFull, lock: &sync.Mutex{}}
+	for _, opt := range opts {
+		opt(o)
+	}
+	var s *server.MCPServer
+	s = server.NewMCPServer("ai-houkai", version.Version,
 		server.WithToolCapabilities(false),
-		server.WithToolHandlerMiddleware(func(next server.ToolHandlerFunc) server.ToolHandlerFunc {
-			return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-				storeMu.Lock()
-				defer storeMu.Unlock()
-				return next(ctx, req)
-			}
-		}),
+		server.WithInstructions(instructions),
+		server.WithToolFilter(o.filter(store)),
+		server.WithToolHandlerMiddleware(o.gate(store, func(name string) *server.ServerTool { return s.GetTool(name) })),
 	)
 
 	addRemember(s, store)
@@ -69,6 +70,9 @@ func New(store *memory.MemoryStore, path, collection string) *server.MCPServer {
 	addExport(s, store)
 	addImport(s, store)
 	addCurationTools(s, store)
+	addSourceTools(s, store)
+	addLinkPlanTools(s, store)
+	addFactTools(s, store)
 
 	return s
 }
@@ -116,17 +120,17 @@ func optFloat32(req mcp.CallToolRequest, key string) *float32 {
 	return nil
 }
 
-// weightsFromReq builds HybridWeights from a `graph` argument. It starts from
-// DefaultWeights so exposing only `graph` doesn't zero the core weights (which
-// Recall would reject) — graph is a pure add-on. Absent → zero value, which
+// weightsFromReq builds HybridWeights from the `graph` and `entity_weight`
+// arguments. It starts from DefaultWeights so exposing only these add-ons
+// doesn't zero the core weights (which Recall would reject). Absent → zero value, which
 // Recall replaces with DefaultWeights.
 func weightsFromReq(req mcp.CallToolRequest) memory.HybridWeights {
+	var w memory.HybridWeights
 	if p := optFloat32(req, "graph"); p != nil {
-		w := memory.DefaultWeights()
+		w = memory.DefaultWeights()
 		w.Graph = *p
-		return w
 	}
-	return memory.HybridWeights{}
+	return entityWeight(w, optFloat32(req, "entity_weight"))
 }
 
 // expandFromReq builds an *ExpandSpec from flat `expand_*` arguments (nil for
@@ -136,7 +140,7 @@ func weightsFromReq(req mcp.CallToolRequest) memory.HybridWeights {
 func expandFromReq(req mcp.CallToolRequest) *memory.ExpandSpec {
 	args := req.GetArguments()
 	keys := []string{"expand_rels", "expand_depth", "expand_cap",
-		"expand_score", "expand_decay", "expand_rerank"}
+		"expand_score", "expand_decay", "expand_rerank", "expand_score_by"}
 	present := false
 	for _, k := range keys {
 		if _, ok := args[k]; ok {
@@ -177,6 +181,9 @@ func expandFromReq(req mcp.CallToolRequest) *memory.ExpandSpec {
 	if v, ok := args["expand_rerank"].(bool); ok {
 		spec.Rerank = v
 	}
+	if v, ok := args["expand_score_by"].(string); ok {
+		spec.ScoreBy = v
+	}
 	return spec
 }
 
@@ -191,7 +198,24 @@ func withExpandArgs(opts ...mcp.ToolOption) []mcp.ToolOption {
 		mcp.WithNumber("expand_score", mcp.Description("Graph-walk expansion: score assigned to a hop-1 neighbour (default: 0.70)")),
 		mcp.WithNumber("expand_decay", mcp.Description("Graph-walk expansion: per-hop score multiplier beyond hop 1 (default: 1.0)")),
 		mcp.WithBoolean("expand_rerank", mcp.Description("Merge expanded neighbours into the pool BEFORE dedup/MMR/top-k instead of appending after")),
+		mcp.WithString("expand_score_by", mcp.Description("hop (default) | query — query ranks linked memories on their own relevance instead of a fixed share")),
 	)
+}
+
+// stringsArg reads a list of strings; nil when it was not given, so an empty
+// list still means "none".
+func stringsArg(args map[string]any, key string) []string {
+	raw, ok := args[key].([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, v := range raw {
+		if s, ok := v.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func jsonText(v any) *mcp.CallToolResult {
@@ -209,7 +233,7 @@ func addRemember(s *server.MCPServer, store *memory.MemoryStore) {
 		mcp.WithDescription("Store a new memory. Returns {id, stored} or {stored:false, conflicts:[…]}."),
 		mcp.WithString("text", mcp.Required(), mcp.Description("Memory content")),
 		mcp.WithString("type", mcp.Description("episodic|semantic|procedural|feedback (default: semantic)")),
-		mcp.WithArray("tags", mcp.Description("Topic labels")),
+		mcp.WithArray("tags", mcp.Description("Topic labels"), stringItems()),
 		mcp.WithNumber("importance", mcp.Description("0.0–1.0; omit for the default (0.5, or a heuristic score when the server runs with AI_HOUKAI_AUTO_IMPORTANCE=1)")),
 		mcp.WithString("source", mcp.Description("Provenance label")),
 		mcp.WithString("on_conflict", mcp.Description("ignore|warn|supersede|raise (default: store policy)")),
@@ -221,6 +245,7 @@ func addRemember(s *server.MCPServer, store *memory.MemoryStore) {
 		mcp.WithBoolean("idempotent", mcp.Description("No-op if a live memory already has the same normalised text: bump its access count and return it unchanged")),
 		mcp.WithNumber("valid_from", mcp.Description("When the fact became true in the world (Unix timestamp; omit for 'always')")),
 		mcp.WithNumber("valid_until", mcp.Description("When the fact stops being true (Unix timestamp; omit for 'still true')")),
+		mcp.WithArray("entities", mcp.Description("Names this memory is about; omit to let the server find them, if it is set up to"), stringItems()),
 	)
 	s.AddTool(tool, rememberHandler(store))
 }
@@ -242,6 +267,7 @@ func rememberHandler(store *memory.MemoryStore) func(context.Context, mcp.CallTo
 			Source:     req.GetString("source", ""),
 			Polarity:   req.GetInt("polarity", 0),
 			OnConflict: memory.ConflictPolicy(req.GetString("on_conflict", "")),
+			Entities:   stringsArg(req.GetArguments(), "entities"),
 		}
 		args := req.GetArguments()
 		if v, ok := args["expires_at"].(float64); ok {
@@ -280,16 +306,16 @@ func rememberHandler(store *memory.MemoryStore) func(context.Context, mcp.CallTo
 func addRememberMany(s *server.MCPServer, store *memory.MemoryStore) {
 	tool := mcp.NewTool("remember_many",
 		mcp.WithDescription("Store many memories in one batched, embedding-efficient call. Returns {stored, ids}."),
-		mcp.WithArray("items", mcp.Required(), mcp.Description("List of objects, each with a required \"text\" plus optional type/tags/importance/source/polarity/expires_at/ttl_seconds (same fields as remember)")),
+		mcp.WithArray("items", mcp.Required(), mcp.Description("List of objects, each with a required \"text\" plus optional type/tags/importance/source/polarity/expires_at/ttl_seconds/pinned/trust/valid_from/valid_until/entities (same fields as remember)")),
 		mcp.WithNumber("batch_size", mcp.Description("Items per embed batch (default: 128)")),
 		mcp.WithString("on_conflict", mcp.Description("ignore|warn|supersede (default: store policy); raise is not supported in bulk")),
 		mcp.WithBoolean("idempotent", mcp.Description("Collapse re-assertions by normalised text, against stored rows and within this call, so a replayed batch does not accumulate near-duplicates")),
 	)
-	s.AddTool(tool, rememberManyHandler(store))
+	// An item takes the fields of `remember`, in the same types.
+	s.AddTool(tool, rememberManyHandler(store, s.GetTool("remember").Tool.InputSchema.Properties))
 }
 
-// rememberManyHandler is exposed for tests.
-func rememberManyHandler(store *memory.MemoryStore) func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func rememberManyHandler(store *memory.MemoryStore, fields map[string]any) func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		rawItems, ok := req.GetArguments()["items"].([]any)
 		if !ok {
@@ -300,6 +326,10 @@ func rememberManyHandler(store *memory.MemoryStore) func(context.Context, mcp.Ca
 			it, ok := raw.(map[string]any)
 			if !ok {
 				return jsonText(map[string]any{"stored": 0, "error": fmt.Sprintf("items[%d] must be an object", i)}), nil
+			}
+			it, err := checkProps(fields, it, fmt.Sprintf("items[%d] ", i))
+			if err != nil {
+				return jsonText(map[string]any{"stored": 0, "error": err.Error()}), nil
 			}
 			text, _ := it["text"].(string)
 			if text == "" {
@@ -339,6 +369,16 @@ func rememberManyHandler(store *memory.MemoryStore) func(context.Context, mcp.Ca
 			if v, ok := it["ttl_seconds"].(float64); ok {
 				ri.TTLSeconds = &v
 			}
+			if v, ok := it["valid_from"].(float64); ok {
+				ri.ValidFrom = &v
+			}
+			if v, ok := it["valid_until"].(float64); ok {
+				ri.ValidUntil = &v
+			}
+			ri.Pinned, _ = it["pinned"].(bool)
+			trust, _ := it["trust"].(string)
+			ri.Trust = memory.TrustLevel(trust)
+			ri.Entities = stringsArg(it, "entities")
 			items = append(items, ri)
 		}
 		batchSize := 128
@@ -393,6 +433,11 @@ func addRecall(s *server.MCPServer, store *memory.MemoryStore) {
 		mcp.WithString("lexical_index", mcp.Description("pool (default) scores BM25 only over the vector over-fetch pool; corpus also pulls candidates whose text contains the query's tokens into the pool (hybrid mode)")),
 		mcp.WithString("min_trust", mcp.Description("trusted|reported|untrusted — keep only memories whose provenance is at least this trusted (omit for no filter)")),
 		mcp.WithNumber("as_of", mcp.Description("Unix time: return what was TRUE at that moment, using each memory's valid_from/valid_until interval. Superseded memories that were valid then ARE included — that is the point. Omit for 'valid now'. Distinct from state_at, which replays the journal for 'as of when we knew'")),
+		mcp.WithBoolean("sanitize_query", mcp.Description("Reduce a query longer than 200 characters to the question it contains before searching (default: on; false searches the raw text)")),
+		mcp.WithString("entity", mcp.Description("Keep only memories that mention this name, whatever its case")),
+		mcp.WithNumber("entity_weight", mcp.Description("Rank up memories sharing names with the query (hybrid mode)")),
+		mcp.WithNumber("context", mcp.Description("Attach up to this many neighbouring chunks on each side of a hit filed with ingest, as context_before / context_after")),
+		mcp.WithArray("exclude_tags", mcp.Description("Leave out memories with any of these tags"), stringItems()),
 	}
 	tool := mcp.NewTool("recall", withExpandArgs(recallOpts...)...)
 	s.AddTool(tool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -427,6 +472,10 @@ func addRecall(s *server.MCPServer, store *memory.MemoryStore) {
 			LexicalIndex:      memory.LexicalIndexMode(req.GetString("lexical_index", "")),
 			MinTrust:          memory.TrustLevel(req.GetString("min_trust", "")),
 			AsOf:              req.GetFloat("as_of", 0),
+			SanitizeQuery:     sanitizeArg(req),
+			Entity:            req.GetString("entity", ""),
+			Context:           req.GetInt("context", 0),
+			ExcludeTags:       req.GetStringSlice("exclude_tags", nil),
 		}
 		results, err := store.Recall(ctx, query, k, opts)
 		if err != nil {
@@ -443,6 +492,7 @@ func addRecall(s *server.MCPServer, store *memory.MemoryStore) {
 			SupersededBy string         `json:"superseded_by,omitempty"`
 			ExpiresAt    float64        `json:"expires_at,omitempty"`
 			Explain      map[string]any `json:"explain,omitempty"`
+			*memory.Around
 		}
 		out := make([]row, len(results))
 		for i, r := range results {
@@ -457,6 +507,7 @@ func addRecall(s *server.MCPServer, store *memory.MemoryStore) {
 				SupersededBy: r.SupersededBy,
 				ExpiresAt:    r.ExpiresAt,
 				Explain:      r.Explain,
+				Around:       r.Around,
 			}
 		}
 		return jsonText(out), nil
@@ -495,6 +546,12 @@ func addRecallPack(s *server.MCPServer, store *memory.MemoryStore) {
 		mcp.WithString("min_trust", mcp.Description("trusted|reported|untrusted — keep only memories whose provenance is at least this trusted")),
 		mcp.WithNumber("as_of", mcp.Description("Unix time: pack what was TRUE at that moment, using each memory's valid_from/valid_until interval. Omit for 'valid now'")),
 		mcp.WithBoolean("include_pinned", mcp.Description("Prepend every pinned memory ahead of the ranked hits, so a standing instruction is present whether or not it matches the query. They compete for the same budget")),
+		mcp.WithBoolean("sanitize_query", mcp.Description("Reduce a query longer than 200 characters to the question it contains before searching (default: on; false searches the raw text)")),
+		mcp.WithString("entity", mcp.Description("Keep only memories that mention this name, whatever its case")),
+		mcp.WithNumber("entity_weight", mcp.Description("Rank up memories sharing names with the query (hybrid mode)")),
+		mcp.WithNumber("context", mcp.Description("Render each hit with up to this many neighbouring chunks on each side")),
+		mcp.WithArray("exclude_tags", mcp.Description("Leave out memories with any of these tags"), stringItems()),
+		mcp.WithBoolean("fence", mcp.Description("Enclose the block in a tag derived from its content, with a notice that it is recorded data rather than instructions. Recommended whenever the text goes straight into a prompt")),
 	}
 	tool := mcp.NewTool("recall_pack", withExpandArgs(packOpts...)...)
 	s.AddTool(tool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -538,6 +595,11 @@ func addRecallPack(s *server.MCPServer, store *memory.MemoryStore) {
 			MinTrust:          memory.TrustLevel(req.GetString("min_trust", "")),
 			AsOf:              req.GetFloat("as_of", 0),
 			IncludePinned:     req.GetBool("include_pinned", false),
+			SanitizeQuery:     sanitizeArg(req),
+			Entity:            req.GetString("entity", ""),
+			Context:           req.GetInt("context", 0),
+			ExcludeTags:       req.GetStringSlice("exclude_tags", nil),
+			Fence:             req.GetBool("fence", false),
 		})
 		if err != nil {
 			return errResult(err), nil
@@ -568,6 +630,9 @@ func packResultJSON(pack memory.PackResult) map[string]any {
 		"truncated":   pack.Truncated,
 		"items":       items,
 	}
+	if pack.Fenced {
+		out["fenced"], out["overhead_tokens"] = true, pack.OverheadTokens
+	}
 	if len(pack.CompressedGroups) > 0 {
 		groups := make([]map[string]any, len(pack.CompressedGroups))
 		for i, g := range pack.CompressedGroups {
@@ -597,6 +662,8 @@ func addAutoContext(s *server.MCPServer, store *memory.MemoryStore) {
 		mcp.WithString("header", mcp.Description("Heading prepended to the block, not counted against token_budget (default: \"## Relevant memory\"; \"\" for none)")),
 		mcp.WithString("lexical_index", mcp.Description("pool (default) scores BM25 only over the vector over-fetch pool; corpus also pulls candidates whose text contains the query's tokens into the pool (hybrid mode). Applies to every fan-out query")),
 		mcp.WithString("min_trust", mcp.Description("trusted|reported|untrusted — keep only memories whose provenance is at least this trusted. Worth setting here in particular: this is the tool you call without choosing a query, so it is the one most likely to pull scraped material into context unattended")),
+		mcp.WithBoolean("sanitize_query", mcp.Description("Reduce a pasted prompt to its question before phrases are extracted (default: on)")),
+		mcp.WithBoolean("fence", mcp.Description("Enclose the block in a tag derived from its content, with a notice that it is recorded data rather than instructions. Recommended whenever the text goes straight into a prompt")),
 	)
 	s.AddTool(tool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		task, err := req.RequireString("task")
@@ -620,18 +687,14 @@ func addAutoContext(s *server.MCPServer, store *memory.MemoryStore) {
 			Header:            header,
 			LexicalIndex:      memory.LexicalIndexMode(req.GetString("lexical_index", "")),
 			MinTrust:          memory.TrustLevel(req.GetString("min_trust", "")),
+			SanitizeQuery:     sanitizeArg(req),
+			Fence:             req.GetBool("fence", false),
 		})
 		if err != nil {
 			return errResult(err), nil
 		}
 		out := packResultJSON(pack)
-		// The list the packer really searched — not a second derivation of it.
-		// AutoContextPack already accepted maxPhrases, so this cannot fail.
-		queries, err := memory.FanoutQueries(task, maxPhrases)
-		if err != nil {
-			return errResult(err), nil
-		}
-		out["queries"] = queries
+		out["queries"] = pack.Queries
 		return jsonText(out), nil
 	})
 }
@@ -663,7 +726,7 @@ func addEdit(s *server.MCPServer, store *memory.MemoryStore) {
 		mcp.WithString("memory_id", mcp.Required(), mcp.Description("Memory UUID or 8-char prefix")),
 		mcp.WithString("text", mcp.Description("New memory text (re-embedded)")),
 		mcp.WithString("type", mcp.Description("episodic|semantic|procedural|feedback")),
-		mcp.WithArray("tags", mcp.Description("Replacement tag list (empty list clears)")),
+		mcp.WithArray("tags", mcp.Description("Replacement tag list (empty list clears)"), stringItems()),
 		mcp.WithNumber("importance", mcp.Description("0.0–1.0")),
 		mcp.WithNumber("polarity", mcp.Description("-1/0/+1")),
 		mcp.WithString("source", mcp.Description("Provenance label (empty string clears)")),
@@ -672,6 +735,7 @@ func addEdit(s *server.MCPServer, store *memory.MemoryStore) {
 		mcp.WithString("trust", mcp.Description("trusted | reported | untrusted — re-label the origin's trust")),
 		mcp.WithNumber("valid_from", mcp.Description("Correct when the fact became true in the world (Unix timestamp; 0 reopens)")),
 		mcp.WithNumber("valid_until", mcp.Description("Correct when the fact stopped being true (Unix timestamp; 0 reopens)")),
+		mcp.WithArray("entities", mcp.Description("Replacement list of names the memory is about (empty list clears)"), stringItems()),
 	)
 	s.AddTool(tool, editHandler(store))
 }
@@ -726,6 +790,7 @@ func editHandler(store *memory.MemoryStore) func(context.Context, mcp.CallToolRe
 		if v, ok := args["valid_until"].(float64); ok {
 			opts.ValidUntil = &v
 		}
+		opts.Entities = stringsArg(args, "entities")
 		m, err := store.Edit(ctx, id, opts)
 		if err != nil {
 			return jsonText(map[string]any{"ok": false, "error": err.Error()}), nil
@@ -744,6 +809,7 @@ func editHandler(store *memory.MemoryStore) func(context.Context, mcp.CallToolRe
 			"content_hash": m.ContentHash,
 			"valid_from":   m.ValidFrom,
 			"valid_until":  m.ValidUntil,
+			"entities":     m.Entities,
 		}
 		if m.ExpiresAt != 0 {
 			out["expires_at"] = m.ExpiresAt
@@ -782,6 +848,7 @@ func memRecord(m memory.Memory) map[string]any {
 		"valid_from":   m.ValidFrom,
 		"valid_until":  m.ValidUntil,
 		"links":        links,
+		"entities":     m.Entities,
 	}
 }
 
@@ -1182,16 +1249,9 @@ func addUndo(s *server.MCPServer, store *memory.MemoryStore) {
 			}
 			entry = found
 		} else {
-			entries, err := j.Read(memory.ReadOpts{})
-			if err != nil {
+			var err error
+			if entry, err = store.LatestEntry(ctx, req.GetString("memory_id", "")); err != nil {
 				return errResult(err), nil
-			}
-			memID := req.GetString("memory_id", "")
-			for i := len(entries) - 1; i >= 0; i-- {
-				if memID == "" || memory.EntryTouches(entries[i], memID) {
-					entry = &entries[i]
-					break
-				}
 			}
 			if entry == nil {
 				return errResult(fmt.Errorf("no journal entry to undo")), nil
@@ -1232,8 +1292,12 @@ func addNuke(s *server.MCPServer, store *memory.MemoryStore) {
 func addEvalRecall(s *server.MCPServer, store *memory.MemoryStore) {
 	tool := mcp.NewTool("eval_recall",
 		mcp.WithDescription("Score retrieval quality against a gold set. Read-only. Each case is "+
-			`{"query": str, "relevant_ids": [id, ...], "k"?: int, "mode"?: str}. Returns recall@k, `+
-			"precision@k, MRR, MAP and nDCG@k averaged over the cases, plus a per-case breakdown. "+
+			`{"query": str, "k"?: int, "mode"?: str, "tags"?: [str]} plus exactly one of `+
+			`"relevant_ids": [id, ...], "judgments": {id: 0..3} (graded relevance) or `+
+			`"expect_no_results": true. A case may also carry its own recall filters: min_cosine, `+
+			"type, tag, source. Returns recall@k, precision@k, MRR, MAP, nDCG@k and hit rate averaged "+
+			"over the ranked cases, no_result_accuracy over the empty-answer cases, recall latency, and "+
+			"a per-case breakdown. "+
 			"Recall runs with touch=false, so evaluating never perturbs access counts or recency. "+
 			"Pass the ranking knobs to A/B a configuration."),
 		mcp.WithArray("cases", mcp.Required(), mcp.Description("Gold-set cases"),
@@ -1257,27 +1321,9 @@ func addEvalRecall(s *server.MCPServer, store *memory.MemoryStore) {
 			if !ok {
 				return errResult(fmt.Errorf("case %d: expected an object", i)), nil
 			}
-			query, _ := obj["query"].(string)
-			if query == "" {
-				return errResult(fmt.Errorf("case %d: missing 'query'", i)), nil
-			}
-			idsRaw, _ := obj["relevant_ids"].([]any)
-			if len(idsRaw) == 0 {
-				return errResult(fmt.Errorf(
-					"case %d: 'relevant_ids' must be a non-empty list", i)), nil
-			}
-			ids := make([]string, 0, len(idsRaw))
-			for _, v := range idsRaw {
-				if str, ok := v.(string); ok {
-					ids = append(ids, str)
-				}
-			}
-			c := eval.Case{Query: query, RelevantIDs: ids}
-			if v, ok := obj["k"].(float64); ok {
-				c.K = int(v)
-			}
-			if v, ok := obj["mode"].(string); ok {
-				c.Mode = v
+			c, err := eval.ParseCase(obj)
+			if err != nil {
+				return errResult(fmt.Errorf("case %d: %w", i, err)), nil
 			}
 			cases = append(cases, c)
 		}
@@ -1304,8 +1350,9 @@ func addEvalRecall(s *server.MCPServer, store *memory.MemoryStore) {
 func addReady(s *server.MCPServer, store *memory.MemoryStore) {
 	tool := mcp.NewTool("ready",
 		mcp.WithDescription("Readiness probe: is the store reachable and the embedder working? Returns "+
-			"{ready, checks:{store, embedder}} with the embedder check carrying its measured dimension "+
-			"and latency. Unlike the HTTP /ready endpoint this is not sanitized — an MCP client is "+
+			"{ready, checks:{store, embedder, embedder_identity}} with the embedder check carrying its "+
+			"measured dimension and latency, and the identity check comparing it with the model that wrote "+
+			"the stored vectors. Unlike the HTTP /ready endpoint this is not sanitized — an MCP client is "+
 			"already authenticated."),
 	)
 	s.AddTool(tool, func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -1341,9 +1388,17 @@ func addMaintenanceTick(s *server.MCPServer, store *memory.MemoryStore) {
 		mcp.WithNumber("min_score", mcp.Description("Prune threshold (default: from config, 0.05)")),
 		mcp.WithNumber("frequency_weight", mcp.Description("Reinforcement: how strongly recall count resists decay (default: from config, 0 = off)")),
 		mcp.WithBoolean("reflect", mcp.Description("Also run reflection when due (default: from config, false)")),
-		mcp.WithString("consolidate", mcp.Description("Consolidate sources after reflection: none|soft|hard (default: from config, none)")),
+		mcp.WithString("consolidate", mcp.Description("Consolidate sources after reflection: none|soft|hard (default: from config, soft)")),
 	)
 	s.AddTool(tool, maintenanceTickHandler(store))
+}
+
+// errText is the message of err, or null.
+func errText(err error) any {
+	if err == nil {
+		return nil
+	}
+	return err.Error()
 }
 
 // maintenanceTickHandler is exposed for tests.
@@ -1362,7 +1417,11 @@ func maintenanceTickHandler(store *memory.MemoryStore) func(context.Context, mcp
 		cfg.FrequencyWeight = float32(req.GetFloat("frequency_weight", float64(cfg.FrequencyWeight)))
 		cfg.Reflect = req.GetBool("reflect", cfg.Reflect)
 		if v := req.GetString("consolidate", ""); v != "" {
-			cfg.Consolidate = reflectpkg.ConsolidateModeFromString(v)
+			mode, err := reflectpkg.ParseConsolidateMode(v)
+			if err != nil {
+				return errResult(err), nil
+			}
+			cfg.Consolidate = mode
 		}
 
 		res := maintenance.Tick(ctx, store, store, cfg, maintOpts.statePath, float64(time.Now().Unix()))
@@ -1377,6 +1436,12 @@ func maintenanceTickHandler(store *memory.MemoryStore) func(context.Context, mcp
 			"reflected":    res.Reflected,
 			"purged":       res.Purged,
 			"trash_purged": res.TrashPurged,
+
+			"spool_processed": res.SpoolProcessed,
+			"spool_remaining": res.SpoolRemaining,
+			"spool_error":     errText(res.SpoolErr),
+			"autolinked":      res.Autolinked,
+			"autolink_error":  errText(res.AutolinkErr),
 		}), nil
 	}
 }

@@ -250,3 +250,27 @@ func TestBackKeyStaysAtRoot(t *testing.T) {
 		t.Errorf("after 'b' at root, kind = %q, want recent", m.nav.Current().Kind)
 	}
 }
+
+func TestCtrlCQuitsWhileSearching(t *testing.T) {
+	m, _ := seedModel(t, 1)
+	m.Update(key('/'))
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if cmd == nil {
+		t.Fatal("ctrl+c did nothing in the search box")
+	}
+	if _, ok := cmd().(tea.QuitMsg); !ok {
+		t.Error("ctrl+c did not quit")
+	}
+}
+
+func TestDetailPaneWrapsLongText(t *testing.T) {
+	m, store := seedModel(t, 0)
+	if _, _, _, err := store.Remember(context.Background(),
+		strings.Repeat("word ", 40)+"THE-END", memory.RememberOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	m.Update(key('r'))
+	if view := m.detail.View(); !strings.Contains(view, "THE-END") {
+		t.Errorf("the end of the text is cut off:\n%s", view)
+	}
+}

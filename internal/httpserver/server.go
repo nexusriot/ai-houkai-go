@@ -46,12 +46,29 @@
 //	GET    /trash                                  list soft-deleted memories
 //	POST   /trash/restore {memory_id}              bring one back
 //	POST   /trash/purge  {memory_id?, older_than_days?}  permanently drop (irreversible)
+//	POST   /ingest       {text,source,…}           file or refresh a long text (reads no file)
+//	GET    /sources?prefix=                        what has been ingested
+//	POST   /sources/forget {source,dry_run?,hard?} remove one source's memories (dry run by default)
+//	POST   /checkpoint   {items,diary?,…}          several memories and a diary entry in one call
+//	POST   /diary        {agent,entry,…}           append a diary entry
+//	GET    /diary?agent=&last_n=&project=&since=   an agent's latest entries
+//	GET    /wakeup?token_budget=&project=&min_trust=  start-of-session context
+//	GET    /spool                                  the client hooks' queue
+//	POST   /links/suggest {max_links?,max_per_memory?}  propose links between memories sharing names
+//	POST   /links/apply  {plan,force?}             create the links of such a plan
+//	POST   /facts        {subject,predicate,object,…}  state a fact; ends the value it replaces
+//	POST   /facts/retract {subject,predicate,object?,ended?}  end a fact without a successor
+//	GET    /facts?subject=&predicate=&as_of=&include_history=&min_trust=  facts that hold
+//	GET    /facts/timeline?subject=&limit=         everything recorded about a subject
 //
 // Optional bearer-token auth: pass a token (or set AI_HOUKAI_HTTP_TOKEN) and
 // every request must carry "Authorization: Bearer <token>". /health and /ready
 // stay reachable so liveness/readiness probes work without the secret.
 // /export and /import (which read/write server-side paths) additionally
 // require a token to be configured at all; a tokenless server refuses them.
+//
+// Over a read-only store every route that changes something answers 403 with
+// code "read_only".
 package httpserver
 
 import (
@@ -71,8 +88,11 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
+	"github.com/nexusriot/ai-houkai-go/internal/capabilities"
 	"github.com/nexusriot/ai-houkai-go/internal/memory"
+	"github.com/nexusriot/ai-houkai-go/internal/sanitize"
 	"github.com/nexusriot/ai-houkai-go/internal/timeparse"
 )
 
@@ -104,6 +124,9 @@ type Server struct {
 	// store_lock, held tightly around just the store call (not the response
 	// write). Serve is the store's only in-process user, so this is sufficient.
 	storeMu sync.Mutex
+
+	// afterCall, when set, runs after every store call, still under storeMu.
+	afterCall func(context.Context)
 }
 
 // New builds a Server. path/collection are reported by /health and /stats;
@@ -115,8 +138,8 @@ func New(store *memory.MemoryStore, path, collection, token string) *Server {
 // Handler returns the routed http.Handler with auth + panic recovery applied.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health", s.wrap(s.health))
-	mux.HandleFunc("GET /ready", s.wrap(s.ready))
+	mux.HandleFunc("GET /health", s.wrapUnlocked(s.health))
+	mux.HandleFunc("GET /ready", s.wrapUnlocked(s.ready))
 	mux.HandleFunc("GET /stats", s.wrap(s.stats))
 	mux.HandleFunc("GET /metrics", s.wrap(s.metrics))
 	mux.HandleFunc("GET /memories", s.wrap(s.list))
@@ -156,23 +179,36 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /trash", s.wrap(s.trashList))
 	mux.HandleFunc("POST /trash/restore", s.wrap(s.trashRestore))
 	mux.HandleFunc("POST /trash/purge", s.wrap(s.trashPurge))
+	s.sourceRoutes(mux)
 	return s.middleware(mux)
 }
 
 // ListenAndServe binds host:port and serves until ctx is cancelled.
 func (s *Server) ListenAndServe(ctx context.Context, host string, port int) error {
 	srv := s.newHTTPServer(net.JoinHostPort(host, strconv.Itoa(port)))
+	stopped := make(chan struct{})
 	go func() {
+		defer close(stopped)
 		<-ctx.Done()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shutCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 		defer cancel()
-		_ = srv.Shutdown(shutCtx)
+		if srv.Shutdown(shutCtx) != nil {
+			_ = srv.Close() // cancels the requests still running
+		}
 	}()
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
+	// ListenAndServe returns as soon as the shutdown BEGINS. The caller exits
+	// next, so wait for the requests in progress, and for the store.
+	<-stopped
+	s.storeMu.Lock()
+	defer s.storeMu.Unlock()
 	return nil
 }
+
+// shutdownGrace is how long requests in progress may take to finish.
+const shutdownGrace = 15 * time.Second
 
 // newHTTPServer builds the http.Server with every timeout set. With only
 // ReadHeaderTimeout, a client that sent headers and then trickled (or never
@@ -321,13 +357,27 @@ func (s *Server) authorized(r *http.Request) bool {
 // *httpError with its status and any other error as a 500.
 type apiFunc func(r *http.Request) (int, any, error)
 
-func (s *Server) wrap(fn apiFunc) http.HandlerFunc {
+func (s *Server) wrap(fn apiFunc) http.HandlerFunc { return s.serve(fn, s.callLocked) }
+
+// wrapUnlocked is wrap for the probes: waiting for the store lock behind a
+// slow embedder, they would report a working server as dead.
+func (s *Server) wrapUnlocked(fn apiFunc) http.HandlerFunc {
+	return s.serve(fn, func(fn apiFunc, r *http.Request) (int, any, error) { return fn(r) })
+}
+
+func (s *Server) serve(fn apiFunc, call func(apiFunc, *http.Request) (int, any, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if c, ok := capabilities.ForRoute(r.Pattern); ok {
+			if refused := capabilities.Refuse(c, s.store.ReadOnly(), capabilities.ProfileFull); refused != nil {
+				writeJSON(w, 403, refused)
+				return
+			}
+		}
 		// Read the body BEFORE taking storeMu: a client that sends headers and
 		// then stalls its body must only tie up its own goroutine, not every
 		// other request waiting on the store lock.
 		bufferBody(r)
-		status, payload, err := s.callLocked(fn, r)
+		status, payload, err := call(fn, r)
 		if err != nil {
 			var he *httpError
 			if errors.As(err, &he) {
@@ -338,6 +388,10 @@ func (s *Server) wrap(fn apiFunc) http.HandlerFunc {
 			// error, not an internal fault (mirrors Python's ValueError → 400).
 			if memory.IsValidationError(err) {
 				writeJSON(w, 400, map[string]any{"error": err.Error()})
+				return
+			}
+			if errors.Is(err, memory.ErrNotFound) {
+				writeJSON(w, 404, map[string]any{"error": err.Error()})
 				return
 			}
 			writeJSON(w, 500, map[string]any{"error": fmt.Sprintf("%T: %v", err, err)})
@@ -353,6 +407,9 @@ func (s *Server) wrap(fn apiFunc) http.HandlerFunc {
 func (s *Server) callLocked(fn apiFunc, r *http.Request) (status int, payload any, err error) {
 	s.storeMu.Lock()
 	defer s.storeMu.Unlock()
+	if s.afterCall != nil {
+		defer s.afterCall(r.Context())
+	}
 	// The body/query coercers reject mistyped values by panicking with an
 	// *httpError — Go handler signatures give them no error channel of their
 	// own. Anything else keeps panicking.
@@ -550,26 +607,13 @@ func (s *Server) remember(r *http.Request) (int, any, error) {
 		Source:     bodyStr(b, "source", ""),
 		Polarity:   bodyInt(b, "polarity", 0),
 		OnConflict: memory.ConflictPolicy(bodyStr(b, "on_conflict", "")),
+		Entities:   strList(b, "entities"),
 		Pinned:     bodyBool(b, "pinned"),
 		Trust:      memory.TrustLevel(bodyStr(b, "trust", "")),
 		Idempotent: bodyBool(b, "idempotent"),
 	}
-	// Valid time — when the memory was true, as opposed to when we learned it.
-	// Probed as float64 like the TTL below: an epoch needs the precision.
-	if v, ok := b["valid_from"].(float64); ok {
-		opts.ValidFrom = &v
-	}
-	if v, ok := b["valid_until"].(float64); ok {
-		opts.ValidUntil = &v
-	}
-	// TTL: probe as float64 (JSON numbers) — an epoch needs float64 precision,
-	// which bodyFloatPtr (*float32) can't carry.
-	if v, ok := b["expires_at"].(float64); ok {
-		opts.ExpiresAt = &v
-	}
-	if v, ok := b["ttl_seconds"].(float64); ok {
-		opts.TTLSeconds = &v
-	}
+	opts.ValidFrom, opts.ValidUntil = bodyF64Ptr(b, "valid_from"), bodyF64Ptr(b, "valid_until")
+	opts.ExpiresAt, opts.TTLSeconds = bodyF64Ptr(b, "expires_at"), bodyF64Ptr(b, "ttl_seconds")
 	mem, stored, conflicts, err := s.store.Remember(r.Context(), text, opts)
 	if err != nil {
 		var ce *memory.ConflictError
@@ -623,14 +667,13 @@ func (s *Server) rememberMany(r *http.Request) (int, any, error) {
 				Importance: bodyFloatPtr(it, "importance"),
 				Source:     bodyStr(it, "source", ""),
 				Polarity:   bodyInt(it, "polarity", 0),
+				Pinned:     bodyBool(it, "pinned"),
+				Trust:      memory.TrustLevel(bodyStr(it, "trust", "")),
+				Entities:   strList(it, "entities"),
 			},
 		}
-		if v, ok := it["expires_at"].(float64); ok {
-			ri.ExpiresAt = &v
-		}
-		if v, ok := it["ttl_seconds"].(float64); ok {
-			ri.TTLSeconds = &v
-		}
+		ri.ValidFrom, ri.ValidUntil = bodyF64Ptr(it, "valid_from"), bodyF64Ptr(it, "valid_until")
+		ri.ExpiresAt, ri.TTLSeconds = bodyF64Ptr(it, "expires_at"), bodyF64Ptr(it, "ttl_seconds")
 		items = append(items, ri)
 	}
 	batchSize := bodyInt(b, "batch_size", 128)
@@ -691,45 +734,36 @@ func (s *Server) edit(r *http.Request) (int, any, error) {
 	// "no editable fields" 400 silently made pin/trust/valid-time edits
 	// impossible over HTTP.
 	fields := 0
-	if v, ok := b["pinned"].(bool); ok {
+	if b["pinned"] != nil {
+		v := bodyBool(b, "pinned")
 		opts.Pinned = &v
 		fields++
 	}
-	if v, ok := b["trust"].(string); ok && v != "" {
+	if v := bodyStr(b, "trust", ""); v != "" {
 		t := memory.TrustLevel(v)
 		opts.Trust = &t
 		fields++
 	}
 	// Valid time: correct the interval during which the memory was true. 0 on
 	// an end reopens it.
-	if v, ok := b["valid_from"].(float64); ok {
-		opts.ValidFrom = &v
+	if opts.ValidFrom = bodyF64Ptr(b, "valid_from"); opts.ValidFrom != nil {
 		fields++
 	}
-	if v, ok := b["valid_until"].(float64); ok {
-		opts.ValidUntil = &v
+	if opts.ValidUntil = bodyF64Ptr(b, "valid_until"); opts.ValidUntil != nil {
 		fields++
 	}
-	if v, ok := b["text"].(string); ok {
+	if b["text"] != nil {
+		v := optStr(b, "text")
 		opts.Text = &v
 		fields++
 	}
-	if v, ok := b["type"].(string); ok {
-		mt := memory.MemoryType(v)
+	if b["type"] != nil {
+		mt := memory.MemoryType(optStr(b, "type"))
 		opts.Type = &mt
 		fields++
 	}
-	if raw, present := b["tags"]; present && raw != nil {
-		if arr, ok := raw.([]any); ok {
-			tags := make([]string, 0, len(arr))
-			for _, t := range arr {
-				if ts, ok := t.(string); ok {
-					tags = append(tags, ts)
-				}
-			}
-			opts.Tags = tags
-			fields++
-		}
+	if opts.Tags = strList(b, "tags"); opts.Tags != nil {
+		fields++
 	}
 	if p := bodyFloatPtr(b, "importance"); p != nil {
 		opts.Importance = p
@@ -740,15 +774,15 @@ func (s *Server) edit(r *http.Request) (int, any, error) {
 		opts.Polarity = &n
 		fields++
 	}
-	if raw, present := b["expires_at"]; present && raw != nil {
-		if v, ok := raw.(float64); ok { // 0 clears the TTL
-			opts.ExpiresAt = &v
-			fields++
-		}
+	if opts.ExpiresAt = bodyF64Ptr(b, "expires_at"); opts.ExpiresAt != nil { // 0 clears the TTL
+		fields++
 	}
 	if _, present := b["source"]; present {
-		src, _ := b["source"].(string) // null → "" (clears)
+		src := optStr(b, "source") // null → "" (clears)
 		opts.Source = &src
+		fields++
+	}
+	if opts.Entities = strList(b, "entities"); opts.Entities != nil {
 		fields++
 	}
 	if fields == 0 {
@@ -815,6 +849,11 @@ func (s *Server) recall(r *http.Request) (int, any, error) {
 	if err != nil {
 		return 0, nil, err
 	}
+	payload := map[string]any{}
+	if len(hits) > 0 && hits[0].Explain["_query"] != nil {
+		payload["query"] = hits[0].Explain["_query"]
+		delete(hits[0].Explain, "_query")
+	}
 	out := make([]map[string]any, len(hits))
 	for i, h := range hits {
 		d := memDict(h.Memory)
@@ -822,9 +861,13 @@ func (s *Server) recall(r *http.Request) (int, any, error) {
 		if h.Explain != nil {
 			d["explain"] = h.Explain
 		}
+		if a := h.Around; a != nil {
+			d["context_before"], d["context_after"], d["chunk_index"] = a.Before, a.After, a.ChunkIndex
+		}
 		out[i] = d
 	}
-	return 200, map[string]any{"results": out}, nil
+	payload["results"] = out
+	return 200, payload, nil
 }
 
 func (s *Server) recallPack(r *http.Request) (int, any, error) {
@@ -867,17 +910,28 @@ func (s *Server) recallPack(r *http.Request) (int, any, error) {
 		LexicalIndex:  memory.LexicalIndexMode(bodyStr(b, "lexical_index", "")),
 		IncludePinned: bodyBool(b, "include_pinned"),
 		AsOf:          bodyFloat(b, "as_of", 0),
-	}
-	// header: absent → default; explicit "" → no header line (PackOpts.Header
-	// contract). bodyStr can't express the empty string, so probe the map.
-	if v, ok := b["header"].(string); ok {
-		packOpts.Header = &v
+		SanitizeQuery: sanitizeBody(b),
+		Fence:         bodyBool(b, "fence"),
+		Entity:        optStr(b, "entity"),
+		Context:       bodyInt(b, "context", 0),
+		ExcludeTags:   strList(b, "exclude_tags"),
+		NoTouch:       !bodyBoolDef(b, "touch", true),
+		Header:        headerArg(b),
 	}
 	res, err := s.store.RecallPack(r.Context(), query, packOpts)
 	if err != nil {
 		return 0, nil, err
 	}
 	return 200, packResponse(res), nil
+}
+
+// headerArg: absent is the default heading (nil), an explicit "" none.
+func headerArg(b map[string]any) *string {
+	if b["header"] == nil {
+		return nil
+	}
+	h := optStr(b, "header")
+	return &h
 }
 
 // packResponse renders a PackResult as an HTTP JSON payload, including any
@@ -896,6 +950,10 @@ func packResponse(res memory.PackResult) map[string]any {
 		"budget":      res.Budget,
 		"truncated":   res.Truncated,
 		"items":       items,
+	}
+	// Only when asked for, so an unfenced response is unchanged.
+	if res.Fenced {
+		out["fenced"], out["overhead_tokens"] = true, res.OverheadTokens
 	}
 	if len(res.CompressedGroups) > 0 {
 		groups := make([]map[string]any, len(res.CompressedGroups))
@@ -918,10 +976,9 @@ func (s *Server) autoContext(r *http.Request) (int, any, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	maxPhrases := bodyInt(b, "max_phrases", 3)
 	res, err := s.store.AutoContextPack(r.Context(), task, memory.AutoContextOpts{
 		TokenBudget:       bodyInt(b, "token_budget", memory.DefaultTokenBudget),
-		MaxPhrases:        maxPhrases,
+		MaxPhrases:        bodyInt(b, "max_phrases", 3),
 		Mode:              memory.RecallMode(bodyStr(b, "mode", string(memory.ModeHybrid))),
 		MinCosine:         bodyFloatPtr(b, "min_cosine"),
 		Compress:          bodyBool(b, "compress"),
@@ -929,18 +986,16 @@ func (s *Server) autoContext(r *http.Request) (int, any, error) {
 		CompressMinGroup:  bodyInt(b, "compress_min_group", 2),
 		LexicalIndex:      memory.LexicalIndexMode(bodyStr(b, "lexical_index", "")),
 		MinTrust:          memory.TrustLevel(bodyStr(b, "min_trust", "")),
+		NoTouch:           !bodyBoolDef(b, "touch", true),
+		SanitizeQuery:     sanitizeBody(b),
+		Fence:             bodyBool(b, "fence"),
+		Header:            headerArg(b),
 	})
 	if err != nil {
 		return 0, nil, err
 	}
 	out := packResponse(res)
-	// The list the packer really searched — not a second derivation of it.
-	// AutoContextPack already accepted maxPhrases, so this cannot fail.
-	queries, err := memory.FanoutQueries(task, maxPhrases)
-	if err != nil {
-		return 0, nil, err
-	}
-	out["queries"] = queries
+	out["queries"] = res.Queries
 	return 200, out, nil
 }
 
@@ -1053,17 +1108,7 @@ func (s *Server) subgraph(r *http.Request) (int, any, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	var ids []string
-	switch v := b["memory_ids"].(type) {
-	case string:
-		ids = []string{v}
-	case []any:
-		for _, x := range v {
-			if str, ok := x.(string); ok {
-				ids = append(ids, str)
-			}
-		}
-	}
+	ids := bodyStrSlice(b, "memory_ids")
 	if len(ids) == 0 {
 		return 0, nil, errStatus(400, "missing required field: memory_ids")
 	}
@@ -1102,16 +1147,8 @@ func (s *Server) undo(r *http.Request) (int, any, error) {
 		}
 		entry = found
 	} else {
-		entries, rerr := j.Read(memory.ReadOpts{})
-		if rerr != nil {
-			return 0, nil, rerr
-		}
-		memID := bodyStr(b, "memory_id", "")
-		for i := len(entries) - 1; i >= 0; i-- {
-			if memID == "" || memory.EntryTouches(entries[i], memID) {
-				entry = &entries[i]
-				break
-			}
+		if entry, err = s.store.LatestEntry(r.Context(), bodyStr(b, "memory_id", "")); err != nil {
+			return 0, nil, err
 		}
 		if entry == nil {
 			return 0, nil, errStatus(404, "no journal entry to undo")
@@ -1294,6 +1331,11 @@ func (s *Server) recallParams(r *http.Request) (string, memory.RecallOpts, int, 
 			MinTrust:     memory.TrustLevel(bodyStr(b, "min_trust", "")),
 			LexicalIndex: memory.LexicalIndexMode(bodyStr(b, "lexical_index", "")),
 			AsOf:         bodyFloat(b, "as_of", 0),
+
+			SanitizeQuery: sanitizeBody(b),
+			Entity:        optStr(b, "entity"),
+			Context:       bodyInt(b, "context", 0),
+			ExcludeTags:   strList(b, "exclude_tags"),
 		}, bodyInt(b, "k", 5), nil
 	}
 
@@ -1324,59 +1366,53 @@ func (s *Server) recallParams(r *http.Request) (string, memory.RecallOpts, int, 
 		MinTrust:     memory.TrustLevel(qsStr(r, "min_trust", "")),
 		LexicalIndex: memory.LexicalIndexMode(qsStr(r, "lexical_index", "")),
 		AsOf:         qsFloat(r, "as_of", 0),
+
+		SanitizeQuery: qsBoolDef(r, "sanitize_query", sanitize.RemoteDefault()),
+		Entity:        qsStr(r, "entity", ""),
+		Context:       qsInt(r, "context", 0),
+		ExcludeTags:   strings.FieldsFunc(qsStr(r, "exclude_tags", ""), func(c rune) bool { return c == ',' }),
 	}, qsInt(r, "k", 5), nil
 }
 
-// weightsFromBody builds HybridWeights from a body `graph` field. It starts
-// from DefaultWeights so exposing only `graph` doesn't zero the core weights
-// (which Recall would reject) — graph is a pure add-on. Absent → zero value,
+// weightsFromBody builds HybridWeights from the body's `graph` and `entity_weight`.
+// It starts from DefaultWeights so exposing only these add-ons doesn't zero the
+// core weights (which Recall would reject). Absent → zero value,
 // which Recall replaces with DefaultWeights.
 func weightsFromBody(b map[string]any) memory.HybridWeights {
-	if p := bodyFloatPtr(b, "graph"); p != nil {
-		w := memory.DefaultWeights()
-		w.Graph = *p
-		return w
+	graph, entity := bodyFloatPtr(b, "graph"), bodyFloatPtr(b, "entity_weight")
+	if graph == nil && entity == nil {
+		return memory.HybridWeights{}
 	}
-	return memory.HybridWeights{}
+	w := memory.DefaultWeights()
+	if graph != nil {
+		w.Graph = *graph
+	}
+	if entity != nil {
+		w.Entity = *entity
+	}
+	return w
 }
 
 // expandFromBody builds an *ExpandSpec from a body `expand` object (nil for no
 // expansion). Unspecified fields fall back to the same defaults as Python's
 // ExpandSpec so the two ports behave identically.
 func expandFromBody(b map[string]any) *memory.ExpandSpec {
-	raw, ok := b["expand"].(map[string]any)
-	if !ok {
+	if b["expand"] == nil {
 		return nil
 	}
-	spec := &memory.ExpandSpec{
-		Rels:  []string{"refines", "example_of"},
-		Depth: 1, Cap: 5, Score: 0.70, Decay: 1.0,
+	raw, ok := b["expand"].(map[string]any)
+	if !ok {
+		panic(errStatus(400, "expand: must be an object"))
 	}
-	if v, ok := raw["rels"].([]any); ok && len(v) > 0 {
-		rels := make([]string, 0, len(v))
-		for _, r := range v {
-			if s, ok := r.(string); ok {
-				rels = append(rels, s)
-			}
-		}
-		spec.Rels = rels
+	rels := strList(raw, "rels")
+	if len(rels) == 0 {
+		rels = []string{"refines", "example_of"}
 	}
-	if v, ok := raw["depth"].(float64); ok {
-		spec.Depth = int(v)
+	return &memory.ExpandSpec{
+		Rels: rels, Depth: bodyInt(raw, "depth", 1), Cap: bodyInt(raw, "cap", 5),
+		Score: float32(bodyFloat(raw, "score", 0.70)), Decay: float32(bodyFloat(raw, "decay", 1)),
+		Rerank: bodyBool(raw, "rerank"), ScoreBy: optStr(raw, "score_by"),
 	}
-	if v, ok := raw["cap"].(float64); ok {
-		spec.Cap = int(v)
-	}
-	if v, ok := raw["score"].(float64); ok {
-		spec.Score = float32(v)
-	}
-	if v, ok := raw["decay"].(float64); ok {
-		spec.Decay = float32(v)
-	}
-	if v, ok := raw["rerank"].(bool); ok {
-		spec.Rerank = v
-	}
-	return spec
 }
 
 func memDict(m memory.Memory) map[string]any {
@@ -1426,6 +1462,7 @@ func memDict(m memory.Memory) map[string]any {
 		// it. 0 on either end means unbounded.
 		"valid_from":  m.ValidFrom,
 		"valid_until": m.ValidUntil,
+		"entities":    m.Entities,
 	}
 }
 
@@ -1450,6 +1487,9 @@ func round4(f float32) float64 {
 func clip(s string, n int) string {
 	if len(s) <= n {
 		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
 	}
 	return s[:n]
 }
@@ -1517,10 +1557,26 @@ func requireStr(b map[string]any, key string) (string, error) {
 // worst case: `{"dry_run": "true"}` coerced to false and ran a real purge.
 
 func bodyStr(b map[string]any, key, def string) string {
-	if v, ok := b[key].(string); ok && v != "" {
+	if v := optStr(b, key); v != "" {
 		return v
 	}
 	return def
+}
+
+// parseFinite is strconv.ParseFloat without NaN and the infinities, which it
+// accepts by name: they compare as nothing and cannot be encoded as JSON.
+func parseFinite(s string) (float64, bool) {
+	f, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	return f, err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
+}
+
+// bodyF64Ptr reads an optional number in full precision (nil = absent).
+func bodyF64Ptr(b map[string]any, key string) *float64 {
+	if b[key] == nil {
+		return nil
+	}
+	f := bodyFloat(b, key, 0)
+	return &f
 }
 
 func bodyFloat(b map[string]any, key string, def float64) float64 {
@@ -1535,7 +1591,7 @@ func bodyFloat(b map[string]any, key string, def float64) float64 {
 		f, _ := v.Float64()
 		return f
 	case string:
-		if f, err := strconv.ParseFloat(v, 64); err == nil {
+		if f, ok := parseFinite(v); ok {
 			return f
 		}
 	}
@@ -1575,6 +1631,18 @@ func bodyInt(b map[string]any, key string, def int) int {
 	return int(f)
 }
 
+// parseBool reads a boolean written as text. Anything unknown is an error, not
+// false: for dry_run, false is the dangerous answer.
+func parseBool(s string) (value, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "1", "true", "yes", "on":
+		return true, true
+	case "0", "false", "no", "off", "":
+		return false, true
+	}
+	return false, false
+}
+
 func bodyBool(b map[string]any, key string) bool {
 	return bodyBoolDef(b, key, false)
 }
@@ -1588,40 +1656,25 @@ func bodyBoolDef(b map[string]any, key string, def bool) bool {
 		return v
 	case string:
 		// JSON string "false" must not be truthy (mirrors Python).
-		switch strings.ToLower(v) {
-		case "1", "true", "yes", "on":
-			return true
+		if parsed, ok := parseBool(v); ok {
+			return parsed
 		}
-		return false
 	case float64:
-		return v != 0
-	case json.Number:
-		f, _ := v.Float64()
-		return f != 0
+		if v == 0 || v == 1 {
+			return v == 1
+		}
 	}
 	panic(errStatus(400, "%s: not a valid boolean", key))
 }
 
 // bodyFloatPtr returns a *float32 for an optional numeric field (nil = absent).
 func bodyFloatPtr(b map[string]any, key string) *float32 {
-	switch v := b[key].(type) {
-	case nil:
+	f := bodyF64Ptr(b, key)
+	if f == nil {
 		return nil
-	case bool:
-	case float64:
-		x := float32(v)
-		return &x
-	case json.Number:
-		f, _ := v.Float64()
-		x := float32(f)
-		return &x
-	case string:
-		if f, err := strconv.ParseFloat(v, 64); err == nil {
-			x := float32(f)
-			return &x
-		}
 	}
-	panic(errStatus(400, "%s: not a valid number", key))
+	x := float32(*f)
+	return &x
 }
 
 // bodyStrSlice coerces a string-list field. A lone string becomes a
@@ -1703,8 +1756,8 @@ func qsFloat(r *http.Request, key string, def float64) float64 {
 	if v == "" {
 		return def
 	}
-	f, err := strconv.ParseFloat(v, 64)
-	if err != nil {
+	f, ok := parseFinite(v)
+	if !ok {
 		panic(errStatus(400, "'%s' is not a valid number", v))
 	}
 	return f
@@ -1719,11 +1772,11 @@ func qsBoolDef(r *http.Request, key string, def bool) bool {
 	if v == "" {
 		return def
 	}
-	switch strings.ToLower(v) {
-	case "1", "true", "yes", "on":
-		return true
+	parsed, ok := parseBool(v)
+	if !ok {
+		panic(errStatus(400, "'%s' is not a valid boolean", v))
 	}
-	return false
+	return parsed
 }
 
 func qsSinceUntil(r *http.Request) (since, until float64, err error) {

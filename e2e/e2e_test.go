@@ -1,13 +1,13 @@
 //go:build e2e
 
-// Package e2e drives the three shipped binaries — houkai, ai-houkai-serve and
-// ai-houkai-mcp — as real processes, the way a user or an agent host does.
+// Package e2e drives the shipped binaries — houkai, ai-houkai-serve,
+// ai-houkai-mcp and ai-houkai-hook — as real processes, the way a user or an agent host does.
 //
-// It is meant to run inside the container built from e2e/Dockerfile
+// It is meant to run inside the containers built from e2e/Dockerfile
 // (`make e2e`): no network, read-only root filesystem, unprivileged user. The
-// only thing the binaries need from outside is an embedding backend, so the
-// test serves a deterministic stand-in for Ollama's /api/embed on loopback and
-// points them at it.
+// only thing the binaries need from outside is an embedding backend. In one
+// image that is a deterministic stand-in for Ollama's /api/embed, in the other
+// Ollama itself with a real model (HOUKAI_E2E_OLLAMA names its binary).
 //
 // The `e2e` build tag keeps this out of `go test ./...`. Outside the container
 // (`go test -tags e2e ./e2e`) the binaries are built on the fly.
@@ -25,6 +25,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -42,6 +44,7 @@ var (
 	binDir      string
 	embedURL    string
 	embedCalls  atomic.Int64
+	realModel   bool
 	wordPattern = regexp.MustCompile(`[a-z0-9]+`)
 )
 
@@ -67,11 +70,81 @@ func run(m *testing.M) int {
 		binDir = dir
 	}
 
-	srv := httptest.NewServer(http.HandlerFunc(fakeOllama))
+	backend := http.HandlerFunc(fakeOllama)
+	if ollama := os.Getenv("HOUKAI_E2E_OLLAMA"); ollama != "" {
+		target, stop, err := startOllama(ollama)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "e2e:", err)
+			return 1
+		}
+		defer stop()
+		realModel = true
+		proxy := httputil.NewSingleHostReverseProxy(target)
+		backend = func(w http.ResponseWriter, r *http.Request) {
+			embedCalls.Add(1)
+			proxy.ServeHTTP(w, r)
+		}
+	}
+	srv := httptest.NewServer(backend)
 	defer srv.Close()
 	embedURL = srv.URL
 
 	return m.Run()
+}
+
+// startOllama runs a real Ollama on loopback and loads the model.
+func startOllama(bin string) (*url.URL, func(), error) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, nil, err
+	}
+	addr := l.Addr().String()
+	l.Close()
+	home, err := os.MkdirTemp("", "houkai-e2e-ollama-")
+	if err != nil {
+		return nil, nil, err
+	}
+	var logs bytes.Buffer
+	cmd := exec.Command(bin, "serve")
+	cmd.Env = append(os.Environ(), "HOME="+home, "OLLAMA_HOST="+addr,
+		"OLLAMA_NOPRUNE=1", "OLLAMA_NO_CLOUD=1", "OLLAMA_KEEP_ALIVE=-1") // the model directory is read-only
+	cmd.Stdout, cmd.Stderr = &logs, &logs
+	if err := cmd.Start(); err != nil {
+		return nil, nil, err
+	}
+	exited := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(exited) }()
+	stop := func() {
+		_ = cmd.Process.Signal(syscall.SIGTERM) // it ends its model runner too
+		<-exited
+		os.RemoveAll(home)
+	}
+	target := &url.URL{Scheme: "http", Host: addr}
+	client := http.Client{Timeout: 60 * time.Second}
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		resp, err := client.Post(target.String()+"/api/embed", "application/json",
+			strings.NewReader(`{"model":"all-minilm","input":["warm up"]}`))
+		if err == nil {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return target, stop, nil
+			}
+			err = fmt.Errorf("HTTP %d: %s", resp.StatusCode, body)
+			deadline = time.Time{} // it answered, so waiting will not help
+		}
+		select {
+		case <-exited:
+			deadline = time.Time{}
+		default:
+		}
+		if time.Now().After(deadline) {
+			stop()
+			return nil, nil, fmt.Errorf("ollama did not embed: %w\n%s", err, logs.String())
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 // fakeOllama implements POST /api/embed with a hashed bag-of-words vector:
@@ -349,15 +422,15 @@ func freePort(t *testing.T) int {
 
 // startServe launches ai-houkai-serve and waits for /health. The returned stop
 // func sends SIGTERM and reports how the process exited.
-func (s *sandbox) startServe(token string) (*httpAPI, func() error) {
+func (s *sandbox) startServe(token string, env ...string) (*httpAPI, func() error) {
 	s.t.Helper()
 	port := freePort(s.t)
 	cmd := s.command(context.Background(), "ai-houkai-serve")
-	cmd.Env = s.env(
+	cmd.Env = append(s.env(
 		"AI_HOUKAI_HTTP_HOST=127.0.0.1",
 		fmt.Sprintf("AI_HOUKAI_HTTP_PORT=%d", port),
 		"AI_HOUKAI_HTTP_TOKEN="+token,
-	)
+	), env...)
 	var logs bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &logs, &logs
 	if err := cmd.Start(); err != nil {
@@ -537,9 +610,9 @@ type mcpClient struct {
 	nextID int
 }
 
-func (s *sandbox) startMCP() (*mcpClient, func() error) {
+func (s *sandbox) startMCP(args ...string) (*mcpClient, func() error) {
 	s.t.Helper()
-	cmd := s.command(context.Background(), "ai-houkai-mcp")
+	cmd := s.command(context.Background(), "ai-houkai-mcp", args...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		s.t.Fatal(err)

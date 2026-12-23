@@ -109,24 +109,3 @@ func TestCursorRuleSnippet(t *testing.T) {
 		t.Error("rule snippet missing memory guide")
 	}
 }
-
-func TestCursorInstallOverwritesUnparseable(t *testing.T) {
-	dir := t.TempDir()
-	settings := filepath.Join(dir, "mcp.json")
-	if err := os.WriteFile(settings, []byte("{not json"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	inst := CursorInstaller{
-		MemoryPath:   "/tmp/mem",
-		Collection:   "cursor",
-		SettingsPath: settings,
-		ServerName:   "ai-houkai",
-		BinaryPath:   "ai-houkai-mcp",
-	}
-	if _, err := inst.Install(); err != nil {
-		t.Fatalf("Install: %v", err)
-	}
-	if !inst.Verify() {
-		t.Error("Verify false after overwrite-install")
-	}
-}

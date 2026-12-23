@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build ai-houkai-mcp, ai-houkai-serve and houkai for all target platforms.
+# Build ai-houkai-mcp, ai-houkai-serve, ai-houkai-hook and houkai for all target platforms.
 #
 # Usage:
 #   ./scripts/build.sh                 # all targets
@@ -55,6 +55,11 @@ for target in "${TARGETS[@]}"; do
         go build -trimpath -ldflags "$LDFLAGS" \
         -o "$out_dir/ai-houkai-serve${suffix}" \
         ./cmd/ai-houkai-serve
+
+    GOOS="$GOOS" GOARCH="$GOARCH" CGO_ENABLED=0 \
+        go build -trimpath -ldflags "$LDFLAGS" \
+        -o "$out_dir/ai-houkai-hook${suffix}" \
+        ./cmd/ai-houkai-hook
 
     GOOS="$GOOS" GOARCH="$GOARCH" CGO_ENABLED=0 \
         go build -trimpath -ldflags "$LDFLAGS" \

@@ -9,9 +9,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/nexusriot/ai-houkai-go/internal/hooks"
 	"github.com/nexusriot/ai-houkai-go/internal/maintenance"
 	"github.com/nexusriot/ai-houkai-go/internal/memory"
 	reflectpkg "github.com/nexusriot/ai-houkai-go/internal/reflect"
+	"github.com/nexusriot/ai-houkai-go/internal/spool"
 	"github.com/spf13/cobra"
 )
 
@@ -46,7 +48,20 @@ func maintCfg(cfg Config) maintenance.Config {
 		TrashTTLDays:    cfg.Maintenance.TrashTTLDays,
 		FrequencyWeight: cfg.Maintenance.Decay.FrequencyWeight,
 		Summarizer:      summ,
+
+		AutolinkApply:     cfg.Maintenance.Autolink.Apply,
+		WakeupTokenBudget: hooksConfig().WakeupTokenBudget,
 	}
+}
+
+// hooksConfig is the [hooks] table, or its defaults when it cannot be read.
+func hooksConfig() hooks.Config {
+	cfg, err := hooks.LoadConfig()
+	if err != nil {
+		log.Printf("ai-houkai: %v — using the default [hooks] settings", err)
+		return hooks.DefaultConfig()
+	}
+	return cfg
 }
 
 // MaintenanceRuntime resolves the maintenance.Config and state path for cfg —
@@ -72,6 +87,17 @@ func tickSummary(res maintenance.TickResult) string {
 			summary += fmt.Sprintf(" (+%d past trash retention)", res.TrashPurged)
 		}
 		parts = append(parts, summary)
+	}
+	switch {
+	case res.AutolinkErr != nil:
+		parts = append(parts, fmt.Sprintf("auto-link FAILED: %v", res.AutolinkErr))
+	case res.Autolinked > 0:
+		parts = append(parts, fmt.Sprintf("auto-link linked %d", res.Autolinked))
+	}
+	if res.SpoolErr != nil {
+		parts = append(parts, fmt.Sprintf("spool FAILED: %v", res.SpoolErr))
+	} else if res.SpoolProcessed > 0 {
+		parts = append(parts, fmt.Sprintf("spool filed %d", res.SpoolProcessed))
 	}
 	if len(parts) == 0 {
 		return "nothing to do (jobs not due yet)"
@@ -123,11 +149,25 @@ func newMaintRunCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			store := storeFromCtx(cmd.Context())
 			cfg := cfgFromCtx(cmd.Context())
-			statePath, _, _ := cfg.MaintPaths()
+			statePath, pidPath, _ := cfg.MaintPaths()
 			mc := maintCfg(cfg)
+
+			release, err := maintenance.HoldPid(pidPath)
+			if err != nil {
+				return err
+			}
+			defer release()
 
 			ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGTERM, syscall.SIGINT)
 			defer stop()
+
+			// The daemon files hook jobs too, so hooks need not start a drain.
+			presence, err := spool.HoldPresence(cfg.StorePath, cfg.Collection)
+			if err != nil {
+				log.Printf("maintenance: cannot announce this daemon to client hooks: %v", err)
+			} else {
+				defer presence.Close()
+			}
 
 			log.Printf("maintenance: running every %s (reflect=%v)", mc.Interval, mc.Reflect)
 			runOne := func() {
@@ -182,8 +222,9 @@ func newMaintStartCmd() *cobra.Command {
 
 func newMaintStopCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "stop",
-		Short: "Send SIGTERM to the background daemon",
+		Use:         "stop",
+		Annotations: withoutStore,
+		Short:       "Send SIGTERM to the background daemon",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg := cfgFromCtx(cmd.Context())
 			_, pidPath, _ := cfg.MaintPaths()
@@ -199,7 +240,6 @@ func newMaintStopCmd() *cobra.Command {
 			pid := maintenance.ReadPid(pidPath)
 			if maintenance.StopDaemon(pidPath) {
 				fmt.Printf("SIGTERM sent to daemon (pid %d).\n", pid)
-				maintenance.RemovePid(pidPath)
 			} else {
 				fmt.Println("Failed to send signal — daemon may have already exited.")
 			}
@@ -210,8 +250,9 @@ func newMaintStopCmd() *cobra.Command {
 
 func newMaintStatusCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "status",
-		Short: "Show daemon state, last runs, and next schedules",
+		Use:         "status",
+		Annotations: withoutStore,
+		Short:       "Show daemon state, last runs, and next schedules",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg := cfgFromCtx(cmd.Context())
 			statePath, pidPath, logPath := cfg.MaintPaths()

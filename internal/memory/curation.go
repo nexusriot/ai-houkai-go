@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nexusriot/ai-houkai-go/internal/entities"
 )
 
 // Curation operations: merge, versions, tag management, path-finding, trash.
@@ -108,11 +110,20 @@ func (s *MemoryStore) Merge(ctx context.Context, targetID, otherID, separator st
 	if target.ID == other.ID {
 		return Memory{}, ErrSelfMerge
 	}
+	if target.FactSubject != other.FactSubject || target.FactPredicate != other.FactPredicate {
+		return Memory{}, validationErrorf("cannot merge a fact with a memory that states something else")
+	}
+	if target.SupersededBy != "" && target.SupersededBy != other.ID {
+		// other would be deleted and its content hidden with the target.
+		return Memory{}, validationErrorf("cannot merge into %s: it is superseded by %s — "+
+			"merge into that one, or restore it first", target.ID, target.SupersededBy)
+	}
 	if separator == "" {
 		separator = "\n\n"
 	}
 
-	before := target.ToDict()
+	was := target
+	was.Links = append([]Link{}, target.Links...)
 	target.Text = target.Text + separator + other.Text
 
 	// The merged text now contains other's content, so the result can be no more
@@ -124,9 +135,15 @@ func (s *MemoryStore) Merge(ctx context.Context, targetID, otherID, separator st
 	// so a pin that does not travel is destroyed outright and the working set
 	// silently loses a standing instruction.
 	target.Pinned = target.Pinned || other.Pinned
+	// The longer lifetime wins (0 is forever): with the target's own TTL, a
+	// memory meant to stay would be purged along with a passing one.
+	if target.ExpiresAt != 0 && (other.ExpiresAt == 0 || other.ExpiresAt > target.ExpiresAt) {
+		target.ExpiresAt = other.ExpiresAt
+	}
 	// Tags are unioned too (target's first, order kept): other is deleted, so a
 	// tag only it carried vanished from the whole collection.
 	target.Tags = unionTags(target.Tags, other.Tags)
+	target.Entities = entities.Normalize(append(append([]string{}, target.Entities...), other.Entities...))
 
 	existing := map[string]bool{}
 	for _, l := range target.Links {
@@ -156,10 +173,11 @@ func (s *MemoryStore) Merge(ctx context.Context, targetID, otherID, separator st
 
 	// Text changed, so the vector must be recomputed — a merged memory that
 	// kept the pre-merge embedding would not be findable by its new half.
-	if err := s.UpdateMemory(ctx, target, true); err != nil {
+	before, target, err := s.applyEdit(ctx, was, target)
+	if err != nil {
 		return Memory{}, err
 	}
-	s.journalEntry("edit", target.ID, before, target.ToDict(),
+	s.journalEntry("edit", target.ID, before.ToDict(), target.ToDict(),
 		map[string]any{"merged_from": other.ID})
 
 	if err := s.repointIncoming(ctx, other.ID, target.ID); err != nil {
@@ -169,7 +187,7 @@ func (s *MemoryStore) Merge(ctx context.Context, targetID, otherID, separator st
 	// inherited other's 'supersedes' edges above); Forget would otherwise
 	// release them as if their superseder had simply been deleted. A
 	// target that other superseded becomes live (it is the merge result).
-	if err := s.reassignSuperseded(ctx, other.ID, target.ID); err != nil {
+	if err := s.reassignSuperseded(ctx, []string{other.ID}, target.ID, nil); err != nil {
 		return Memory{}, err
 	}
 	if _, err := s.Forget(ctx, other.ID); err != nil {
@@ -185,7 +203,12 @@ func (s *MemoryStore) Merge(ctx context.Context, targetID, otherID, separator st
 // custom rel outright) and costs two journal entries per edge. A pre-existing
 // newDst → oldDst edge is dropped rather than turned into a self-loop.
 func (s *MemoryStore) repointIncoming(ctx context.Context, oldDst, newDst string) error {
-	for _, src := range s.incomingCandidates(ctx, oldDst, "") {
+	all, err := s.allMemories(ctx)
+	if err != nil {
+		return err
+	}
+	var changes []change
+	for _, src := range all {
 		if src.ID == oldDst {
 			continue
 		}
@@ -221,12 +244,10 @@ func (s *MemoryStore) repointIncoming(ctx context.Context, oldDst, newDst string
 			}
 		}
 		src.Links = newLinks
-		if err := s.UpdateMemory(ctx, src, false); err != nil {
-			return err
-		}
-		s.journalEntry("edit", src.ID, srcBefore, src.ToDict(), nil)
+		changes = append(changes, change{before: srcBefore, mem: src})
 	}
-	return nil
+	_, err = s.writeChanges(ctx, changes)
+	return err
 }
 
 // Versions returns past text states of a memory, oldest first.
@@ -302,7 +323,7 @@ func (s *MemoryStore) rewriteTags(ctx context.Context, fn func([]string) []strin
 	restore := s.AsActor("curation")
 	defer restore()
 
-	changed := 0
+	var changes []change
 	for _, m := range mems {
 		newTags := fn(append([]string(nil), m.Tags...))
 		if newTags == nil || sameStrings(newTags, m.Tags) {
@@ -310,13 +331,9 @@ func (s *MemoryStore) rewriteTags(ctx context.Context, fn func([]string) []strin
 		}
 		before := m.ToDict()
 		m.Tags = newTags
-		if err := s.UpdateMemory(ctx, m, false); err != nil {
-			return changed, err
-		}
-		s.journalEntry("edit", m.ID, before, m.ToDict(), nil)
-		changed++
+		changes = append(changes, change{before: before, mem: m})
 	}
-	return changed, nil
+	return s.writeChanges(ctx, changes)
 }
 
 // RenameTag renames a tag across the collection, de-duplicating on collision.
@@ -436,6 +453,20 @@ func (s *MemoryStore) FindPath(ctx context.Context, fromID, toID string, maxDept
 	return nil, nil
 }
 
+// PathTexts are the texts of a path's memories by id; a missing one has none.
+func (s *MemoryStore) PathTexts(ctx context.Context, hops []PathHop) (map[string]string, error) {
+	ids := make([]string, len(hops))
+	for i, h := range hops {
+		ids[i] = h.ID
+	}
+	mems, err := s.GetMany(ctx, ids)
+	out := make(map[string]string, len(mems))
+	for _, m := range mems {
+		out[m.ID] = m.Text
+	}
+	return out, err
+}
+
 // undirectedAdjacency builds both-directions adjacency from one pass over the
 // link graph — one scan, not one per hop.
 func (s *MemoryStore) undirectedAdjacency(ctx context.Context) (map[string][]PathHop, error) {
@@ -478,25 +509,8 @@ func (s *MemoryStore) Trash(ctx context.Context, memoryID string) (bool, error) 
 	if err != nil {
 		return false, nil
 	}
-	entry := TrashEntry{
-		MemoryID: mem.ID, DeletedAt: nowFloat(), Actor: s.actor,
-		Memory: mem.ToDict(), Collection: s.cfg.Collection,
-	}
-	unlock, err := s.lockTrash()
-	if err != nil {
-		return false, err
-	}
-	err = s.appendTrash(entry)
-	unlock()
-	if err != nil {
-		return false, err
-	}
-	restore := s.AsActor("trash")
-	defer restore()
-	if _, err := s.Forget(ctx, mem.ID); err != nil {
-		return false, err
-	}
-	return true, nil
+	ids, err := s.trashRows(ctx, []Memory{mem}, false)
+	return len(ids) == 1, err
 }
 
 // trashVisible reports whether a trash entry belongs to this store's
@@ -604,6 +618,9 @@ func (s *MemoryStore) TrashList() ([]TrashEntry, error) {
 // the entry is kept instead. With several entries for one id (trash → import
 // → trash), the newest snapshot is restored and older ones stay recoverable.
 func (s *MemoryStore) TrashRestore(ctx context.Context, memoryID string) (Memory, bool, error) {
+	if err := s.refuseIfReadOnly(); err != nil {
+		return Memory{}, false, err
+	}
 	// The read-filter-rewrite below must be atomic against other stores
 	// sharing the trash file (one per collection, or another process) —
 	// unlocked, two concurrent mutations lose whichever rewrite lands first.
@@ -632,6 +649,7 @@ func (s *MemoryStore) TrashRestore(ctx context.Context, memoryID string) (Memory
 		return Memory{}, false, nil
 	}
 	mem := MemoryFromDict(entries[found].Memory)
+	mem.LastAccessed = nowFloat() // or decay would prune it again at once
 	if err := s.UpdateMemory(ctx, mem, true); err != nil {
 		return Memory{}, false, err
 	}
@@ -651,6 +669,9 @@ func (s *MemoryStore) TrashRestore(ctx context.Context, memoryID string) (Memory
 // operation that loses data. Other collections' entries in the shared trash
 // file are untouched.
 func (s *MemoryStore) TrashPurge(memoryID string) (int, error) {
+	if err := s.refuseIfReadOnly(); err != nil {
+		return 0, err
+	}
 	unlock, err := s.lockTrash()
 	if err != nil {
 		return 0, err
@@ -685,6 +706,9 @@ func (s *MemoryStore) TrashPurge(memoryID string) (int, error) {
 // unset retention must never be read as "delete it all". now == 0 means the
 // current time.
 func (s *MemoryStore) TrashPurgeExpired(ttlDays float64, now float64) (int, error) {
+	if err := s.refuseIfReadOnly(); err != nil {
+		return 0, err
+	}
 	if ttlDays <= 0 {
 		return 0, nil
 	}
@@ -721,20 +745,23 @@ func (s *MemoryStore) TrashPurgeExpired(ttlDays float64, now float64) (int, erro
 // loop, so a large prune could stall a maintenance tick. Both this port's
 // reader and Python's gzip module read concatenated members transparently, so
 // the file stays compatible either way.
-func (s *MemoryStore) appendTrash(entry TrashEntry) error {
+func (s *MemoryStore) appendTrash(entries ...TrashEntry) error {
 	path := s.TrashPath()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := openPrivate(path, os.O_APPEND)
 	if err != nil {
 		return err
 	}
 	gz := gzip.NewWriter(f)
-	if err := json.NewEncoder(gz).Encode(entry); err != nil {
-		gz.Close()
-		f.Close()
-		return err
+	enc := json.NewEncoder(gz)
+	for _, entry := range entries {
+		if err := enc.Encode(entry); err != nil {
+			gz.Close()
+			f.Close()
+			return err
+		}
 	}
 	if err := gz.Close(); err != nil {
 		f.Close()
@@ -767,7 +794,7 @@ func (s *MemoryStore) writeTrash(entries []TrashEntry, damaged bool) error {
 		log.Printf("ai-houkai: damaged trash file preserved as %s", keep)
 	}
 	tmp := path + ".tmp"
-	f, err := os.Create(tmp)
+	f, err := openPrivate(tmp, os.O_TRUNC)
 	if err != nil {
 		return err
 	}
@@ -799,6 +826,20 @@ func (s *MemoryStore) writeTrash(entries []TrashEntry, damaged bool) error {
 	}
 	syncDir(dir)
 	return nil
+}
+
+// openPrivate opens path for writing, creating it if need be, and makes it
+// readable by its owner only, as the store directory is: it holds the text of
+// memories, and earlier versions left such files open to everyone.
+func openPrivate(path string, flag int) (*os.File, error) {
+	f, err := os.OpenFile(path, flag|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if st, err := f.Stat(); err == nil && st.Mode().Perm()&0o077 != 0 {
+		_ = f.Chmod(0o600)
+	}
+	return f, nil
 }
 
 // syncDir fsyncs a directory so a rename into it survives a crash. Best

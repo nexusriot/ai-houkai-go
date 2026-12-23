@@ -8,6 +8,7 @@ package timeparse
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -64,7 +65,7 @@ func ParseAt(value string, now time.Time) (float64, bool, error) {
 		return float64(now.Unix()) - amount*relSeconds[unit], true, nil
 	}
 
-	if n, perr := strconv.ParseFloat(text, 64); perr == nil {
+	if n, perr := strconv.ParseFloat(text, 64); perr == nil && !math.IsNaN(n) && !math.IsInf(n, 0) {
 		return n, true, nil
 	}
 

@@ -170,6 +170,7 @@ func newStateAtCmd() *cobra.Command {
 					Type:         string(m.Type),
 					Tags:         m.Tags,
 					Importance:   m.Importance,
+					Source:       m.Source,
 					CreatedAt:    m.CreatedAt,
 					SupersededBy: m.SupersededBy,
 				}

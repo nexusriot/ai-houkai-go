@@ -195,11 +195,15 @@ func addFindPath(s *server.MCPServer, store *memory.MemoryStore) {
 		if err != nil {
 			return errResult(err), nil
 		}
+		texts, err := store.PathTexts(ctx, hops)
+		if err != nil {
+			return errResult(err), nil
+		}
 		path := make([]map[string]any, 0, len(hops))
 		for _, h := range hops {
 			entry := map[string]any{"id": h.ID, "rel": h.Rel}
-			if mem, gerr := store.GetByID(ctx, h.ID); gerr == nil {
-				entry["text"] = clipText(mem.Text, 120)
+			if text, ok := texts[h.ID]; ok {
+				entry["text"] = clipText(text, 120)
 			}
 			path = append(path, entry)
 		}

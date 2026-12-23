@@ -2,10 +2,12 @@ package maintenance
 
 import (
 	"context"
+	"errors"
 	"hash/fnv"
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -112,8 +114,8 @@ func TestPidfileRoundTrip(t *testing.T) {
 		t.Fatalf("ReadPid(missing) = %d, want 0", pid)
 	}
 
-	if err := WritePid(path, 4242); err != nil {
-		t.Fatalf("WritePid: %v", err)
+	if err := os.WriteFile(path, []byte("4242"), 0o644); err != nil {
+		t.Fatal(err)
 	}
 	if pid := ReadPid(path); pid != 4242 {
 		t.Fatalf("ReadPid = %d, want 4242", pid)
@@ -147,21 +149,43 @@ func TestIsAlive(t *testing.T) {
 		t.Fatal("IsAlive(missing pidfile) = true, want false")
 	}
 
-	// Our own pid → alive.
-	if err := WritePid(path, os.Getpid()); err != nil {
-		t.Fatalf("WritePid: %v", err)
+	// The pid of a live process that is not a daemon (a stale file after a
+	// reboot) → not alive, and never signalled.
+	if err := os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	if !IsAlive(path) {
-		t.Fatal("IsAlive(self) = false, want true")
+	if IsAlive(path) || StopDaemon(path) {
+		t.Fatal("a stale pid file passes for a running daemon")
 	}
 
-	// A very high, almost-certainly-unused pid → not alive. os.FindProcess
-	// always succeeds on unix, so IsAlive relies on the signal-0 probe.
-	if err := WritePid(path, 0x7FFFFFFE); err != nil {
-		t.Fatalf("WritePid: %v", err)
+	release, err := HoldPid(path)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if IsAlive(path) {
-		t.Fatal("IsAlive(huge pid) = true, want false")
+	if !IsAlive(path) || ReadPid(path) != os.Getpid() {
+		t.Fatalf("held: alive %v, pid %d", IsAlive(path), ReadPid(path))
+	}
+	if _, err := HoldPid(path); !errors.Is(err, ErrRunning) {
+		t.Fatalf("a second daemon: err = %v, want ErrRunning", err)
+	}
+	release()
+	if IsAlive(path) || ReadPid(path) != 0 {
+		t.Fatalf("released: alive %v, pid %d", IsAlive(path), ReadPid(path))
+	}
+}
+
+func TestTickReportsAStateItCannotSave(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	if err := os.Mkdir(path, 0o755); err != nil { // a directory cannot be replaced by the file
+		t.Fatal(err)
+	}
+	store := newStore(t)
+	if res := Tick(context.Background(), store, store, Config{DecayRate: 0.1, MinScore: 0.05}, path, 1000); res.Err == nil {
+		t.Error("an unsaved state went unreported")
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, "*.tmp-*")); len(left) != 0 {
+		t.Errorf("left behind %v", left)
 	}
 }
 
@@ -172,8 +196,8 @@ func TestStopDaemonNoPid(t *testing.T) {
 		t.Fatal("StopDaemon(missing pidfile) = true, want false")
 	}
 	// A zero/negative pid is also refused.
-	if err := WritePid(path, 0); err != nil {
-		t.Fatalf("WritePid: %v", err)
+	if err := os.WriteFile(path, []byte("0"), 0o644); err != nil {
+		t.Fatal(err)
 	}
 	if StopDaemon(path) {
 		t.Fatal("StopDaemon(pid 0) = true, want false")

@@ -1,12 +1,18 @@
 package vector
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/gob"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 
 	"github.com/google/uuid"
@@ -217,40 +223,38 @@ func (b *ChromemBackend) Add(ctx context.Context, items []Item) (err error) {
 	return b.collection.AddDocuments(context.WithoutCancel(ctx), toDocs(items), 1)
 }
 
-// SearchDocuments returns items whose document text contains substr, using
-// chromem-go's $contains predicate so the scan stays inside the store.
-//
-// QueryWithOptions needs an embedding to rank by, so this uses a zero query and
-// relies on WhereDocument to do the selecting — ordering is irrelevant here
-// because the caller only wants candidate ids to merge into a pool it scores
-// itself.
+// foldText is text as SearchDocuments compares it.
+var foldText = strings.NewReplacer("'", "", "’", "")
+
+// SearchDocuments returns items whose document text contains substr, ignoring
+// case and apostrophes, which the tokens it is asked for no longer have.
+// chromem-go's own $contains predicate compares exactly, so "berlin" would miss
+// every row that spells it "Berlin".
 func (b *ChromemBackend) SearchDocuments(ctx context.Context, substr string, limit int) ([]Item, error) {
 	end, err := b.beginRead()
 	if err != nil {
 		return nil, err
 	}
 	defer end()
-	n := b.collection.Count()
-	if n == 0 || substr == "" || limit <= 0 || b.dim == 0 {
+	if substr == "" || limit <= 0 {
 		return nil, nil
 	}
-	if limit > n {
-		limit = n
-	}
-	probe := make([]float32, b.dim)
-	probe[0] = 1
-	results, err := b.collection.QueryWithOptions(ctx, chromem.QueryOptions{
-		QueryEmbedding: probe,
-		NResults:       limit,
-		WhereDocument:  map[string]string{"$contains": substr},
-	})
+	items, err := b.allOf(ctx, b.collection)
 	if err != nil {
-		// chromem-go returns nil, nil for a filter matching nothing, so an
-		// error here is genuine (bad probe dimension, unsupported operator)
-		// and must reach the caller instead of masquerading as "no match".
 		return nil, err
 	}
-	return resultsToItems(results), nil
+	substr = foldText.Replace(strings.ToLower(substr))
+	var out []Item
+	for _, it := range items {
+		if strings.Contains(foldText.Replace(strings.ToLower(it.Content)), substr) {
+			out = append(out, it)
+		}
+	}
+	if len(out) > limit {
+		sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+		out = out[:limit]
+	}
+	return out, nil
 }
 
 // SearchMetadata returns items whose metadata matches every pair in where.
@@ -281,9 +285,31 @@ func (b *ChromemBackend) SearchMetadata(ctx context.Context, where map[string]st
 	})
 	if err != nil {
 		// A no-match filter is nil, nil in chromem-go — an error is genuine.
+		// Rows of another width can still be read by their metadata (see allOf).
+		if ctx.Err() == nil {
+			if items, xerr := b.exported(b.name); xerr == nil {
+				return matching(items, where, limit), nil
+			}
+		}
 		return nil, err
 	}
 	return resultsToItems(results), nil
+}
+
+func matching(items []Item, where map[string]string, limit int) []Item {
+	var out []Item
+next:
+	for _, it := range items {
+		for k, v := range where {
+			if it.Metadata[k] != v {
+				continue next
+			}
+		}
+		if out = append(out, it); len(out) == limit {
+			break
+		}
+	}
+	return out
 }
 
 func (b *ChromemBackend) Query(ctx context.Context, embedding []float32, k int) ([]Hit, error) {
@@ -352,31 +378,114 @@ func (b *ChromemBackend) allOf(ctx context.Context, col *chromem.Collection) ([]
 	zeroVec := make([]float32, b.dim)
 	results, err := col.QueryEmbedding(ctx, zeroVec, n, nil, nil)
 	if err != nil {
+		if ctx.Err() == nil {
+			// The rows are of another width than this store is configured for,
+			// which is exactly when they need to be read to be re-embedded.
+			if items, xerr := b.exported(col.Name); xerr == nil {
+				return items, nil
+			}
+		}
 		return nil, err
 	}
 	return resultsToItems(results), nil
 }
 
-func (b *ChromemBackend) UpdateMetadata(ctx context.Context, id string, meta map[string]string) (err error) {
+// exported reads a collection through chromem's own export, the one listing
+// that does not compute a similarity per row.
+func (b *ChromemBackend) exported(name string) ([]Item, error) {
+	var buf bytes.Buffer
+	if err := b.db.ExportToWriter(&buf, false, "", name); err != nil {
+		return nil, err
+	}
+	var dump struct {
+		Collections map[string]*struct {
+			Name      string
+			Documents map[string]*chromem.Document
+		}
+	}
+	if err := gob.NewDecoder(&buf).Decode(&dump); err != nil {
+		return nil, err
+	}
+	col := dump.Collections[name]
+	if col == nil {
+		return nil, fmt.Errorf("collection %q not found", name)
+	}
+	items := make([]Item, 0, len(col.Documents))
+	for _, d := range col.Documents {
+		items = append(items, Item{ID: d.ID, Content: d.Content, Embedding: d.Embedding, Metadata: d.Metadata})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].ID < items[j].ID })
+	return items, nil
+}
+
+func (b *ChromemBackend) collectionIDPath(name string) string {
+	sum := sha256.Sum256([]byte(name))
+	return filepath.Join(b.path, ".houkai-collection."+hex.EncodeToString(sum[:])[:12]+".id")
+}
+
+// CollectionID identifies one life of a collection: deleting it (or the whole
+// store directory) and creating it again yields another id. create makes one
+// when there is none yet; otherwise that is "".
+func (b *ChromemBackend) CollectionID(name string, create bool) (string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	release, err := lockStoreDir(filepath.Join(b.path, storeLockFile))
+	if err != nil {
+		return "", fmt.Errorf("chromem store lock: %w", err)
+	}
+	defer release()
+	raw, err := os.ReadFile(b.collectionIDPath(name))
+	if err == nil && len(raw) > 0 {
+		return string(raw), nil
+	}
+	if err != nil && !os.IsNotExist(err) {
+		return "", err
+	}
+	if !create {
+		return "", nil
+	}
+	id := uuid.NewString()
+	return id, os.WriteFile(b.collectionIDPath(name), []byte(id), 0o600)
+}
+
+// Name is the collection this backend is bound to.
+func (b *ChromemBackend) Name() string { return b.name }
+
+func (b *ChromemBackend) UpdateMetadata(ctx context.Context, id string, meta map[string]string) error {
+	_, err := b.UpdateMetadataMany(ctx, []MetadataPatch{{id, meta}})
+	return err
+}
+
+func (b *ChromemBackend) UpdateMetadataMany(ctx context.Context, patches []MetadataPatch) (n int, err error) {
+	if len(patches) == 0 {
+		return 0, nil
+	}
 	end, err := b.beginWrite(ctx)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer func() { end(err) }()
-	// The read happens under the same lock as the write, against a copy just
-	// refreshed from disk, so the patch lands on the current document — not
-	// on a stale one another process has since edited or deleted.
-	doc, err := b.collection.GetByID(ctx, id)
-	if err != nil {
-		return fmt.Errorf("UpdateMetadata get %s: %w", id, err)
+	ctx = context.WithoutCancel(ctx)
+	for _, p := range patches {
+		// The read happens under the same lock as the write, against a copy
+		// just refreshed from disk, so the patch lands on the current document
+		// and not on a stale one another process has since edited or deleted.
+		doc, err := b.collection.GetByID(ctx, p.ID)
+		if err != nil {
+			return n, fmt.Errorf("UpdateMetadata get %s: %w", p.ID, err)
+		}
+		for k, v := range p.Meta {
+			doc.Metadata[k] = v
+		}
+		// AddDocument upserts on id, so no Delete first: a Delete+Add pair left
+		// a window where a crash (or a failed Add) lost the document entirely,
+		// and this path runs on every recall touch.
+		if err := b.collection.AddDocument(ctx, doc); err != nil {
+			return n, err
+		}
+		n++
 	}
-	for k, v := range meta {
-		doc.Metadata[k] = v
-	}
-	// AddDocuments upserts on id, so no Delete first — a Delete+Add pair left
-	// a window where a crash (or a failed Add) lost the document entirely,
-	// and this path runs on every recall touch.
-	return b.collection.AddDocuments(context.WithoutCancel(ctx), []chromem.Document{doc}, 1)
+	return n, nil
 }
 
 func (b *ChromemBackend) Delete(ctx context.Context, ids []string) (err error) {
@@ -442,6 +551,9 @@ func (b *ChromemBackend) DeleteCollection(name string) (err error) {
 		return err
 	}
 	defer func() { end(err) }()
+	if err := os.Remove(b.collectionIDPath(name)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	return b.db.DeleteCollection(name)
 }
 
@@ -471,6 +583,34 @@ func (b *ChromemBackend) CopyCollection(ctx context.Context, src, dst string) (n
 		return 0, err
 	}
 	return len(items), nil
+}
+
+// StoredDim is the width of a stored vector, or 0 for an empty collection.
+func (b *ChromemBackend) StoredDim(ctx context.Context) (int, error) {
+	end, err := b.beginRead()
+	if err != nil {
+		return 0, err
+	}
+	defer end()
+	if b.collection.Count() == 0 {
+		return 0, nil
+	}
+	probe := make([]float32, b.dim)
+	if b.dim > 0 {
+		probe[0] = 1
+	}
+	res, err := b.collection.QueryEmbedding(ctx, probe, 1, nil, nil)
+	if err != nil {
+		items, xerr := b.exported(b.name)
+		if xerr != nil || len(items) == 0 {
+			return 0, err
+		}
+		return len(items[0].Embedding), nil
+	}
+	if len(res) == 0 {
+		return 0, nil
+	}
+	return len(res[0].Embedding), nil
 }
 
 // CosineSim returns the cosine similarity of two vectors (0 when lengths

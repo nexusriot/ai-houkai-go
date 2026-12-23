@@ -344,7 +344,7 @@ func TestMaintPathsPerCollection(t *testing.T) {
 	if !strings.HasPrefix(sa, "/data/store/maintenance_state.") || !strings.HasSuffix(sa, ".json") {
 		t.Fatalf("state = %q", sa)
 	}
-	if pidA != pidB {
-		t.Fatalf("pid path should stay shared: %q %q", pidA, pidB)
+	if pidA == pidB {
+		t.Fatalf("one daemon would stand for both collections: %q", pidA)
 	}
 }

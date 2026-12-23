@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -19,7 +20,7 @@ func runInstall(t *testing.T, args ...string) string {
 	cmd := newInstallCmd()
 	cmd.SetArgs(args)
 	cmd.SetOut(os.Stdout)
-	if err := cmd.Execute(); err != nil {
+	if err := cmd.ExecuteContext(cfgContext(defaultConfig())); err != nil {
 		t.Fatalf("houkai install %v: %v", args, err)
 	}
 	return ""
@@ -145,5 +146,96 @@ func TestBareInstallStillMeansClaudeCode(t *testing.T) {
 	}
 	if !strings.Contains(cmd.Short, "claude-code") {
 		t.Errorf("install Short should still name the clients: %q", cmd.Short)
+	}
+}
+
+// installErr runs the command with HOME redirected: the hook checks look at
+// the default settings.json, which must never be the developer's own.
+func installErr(t *testing.T, args ...string) error {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	cmd := newInstallCmd()
+	cmd.SetArgs(args)
+	cmd.SilenceErrors, cmd.SilenceUsage = true, true
+	return cmd.ExecuteContext(cfgContext(defaultConfig()))
+}
+
+func cfgContext(cfg Config) context.Context {
+	return context.WithValue(context.Background(), cfgKey, cfg)
+}
+
+func TestInstallHooksFlagWritesOnlyTheHooks(t *testing.T) {
+	for _, client := range [][]string{{"claude-code"}, nil} {
+		settings := filepath.Join(t.TempDir(), "settings.json")
+		args := append(client, "--settings", settings, "--memory-path", "/mem")
+		if err := installErr(t, append(args, "--hooks")...); err != nil {
+			t.Fatal(err)
+		}
+		text, _ := os.ReadFile(settings)
+		if strings.Count(string(text), "ai-houkai-hook") != 4 ||
+			!strings.Contains(string(text), "AI_HOUKAI_PATH=/mem ") {
+			t.Errorf("hooks not written: %s", text)
+		}
+		if strings.Contains(string(text), "mcpServers") {
+			t.Error("settings.json must not get an MCP block")
+		}
+		if err := installErr(t, append(args, "--remove-hooks")...); err != nil {
+			t.Fatal(err)
+		}
+		if text, _ = os.ReadFile(settings); strings.TrimSpace(string(text)) != "{}" {
+			t.Errorf("after --remove-hooks: %s", text)
+		}
+	}
+}
+
+func TestInstallHooksLooksWithoutWriting(t *testing.T) {
+	settings := filepath.Join(t.TempDir(), "settings.json")
+	if err := installErr(t, "claude-code", "--hooks", "--print", "--settings", settings); err != nil {
+		t.Fatal(err)
+	}
+	if err := installErr(t, "claude-code", "--hooks", "--verify", "--settings", settings); err == nil {
+		t.Error("--hooks --verify must fail when no hooks are installed")
+	}
+	if _, err := os.Stat(settings); !os.IsNotExist(err) {
+		t.Error("--print and --verify must not write")
+	}
+}
+
+func TestInstallHooksRefusesInvalidSettings(t *testing.T) {
+	settings := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(settings, []byte("{bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := installErr(t, "claude-code", "--hooks", "--settings", settings); err == nil {
+		t.Error("invalid JSON must be refused")
+	}
+	if text, _ := os.ReadFile(settings); string(text) != "{bad" {
+		t.Errorf("file was changed: %s", text)
+	}
+}
+
+func TestInstallHooksFlagsConflict(t *testing.T) {
+	for _, client := range [][]string{{"claude-code"}, nil} {
+		if err := installErr(t, append(client, "--hooks", "--remove-hooks")...); err == nil {
+			t.Errorf("%v: --hooks with --remove-hooks must be refused", client)
+		}
+	}
+}
+
+func TestInstallProfile(t *testing.T) {
+	for _, client := range []string{"claude-code", "cursor", "opencode"} {
+		cfg := filepath.Join(t.TempDir(), "client.json")
+		for profile, want := range map[string]bool{"core": true, "full": false} {
+			if err := installErr(t, client, "--settings", cfg, "--profile", profile); err != nil {
+				t.Fatal(err)
+			}
+			text, _ := os.ReadFile(cfg)
+			if got := strings.Contains(string(text), `"AI_HOUKAI_MCP_PROFILE": "`+profile+`"`); got != want {
+				t.Errorf("%s --profile %s: env entry present = %v", client, profile, got)
+			}
+		}
+		if err := installErr(t, client, "--settings", cfg, "--profile", "tiny"); err == nil {
+			t.Errorf("%s: an unknown profile must be refused", client)
+		}
 	}
 }

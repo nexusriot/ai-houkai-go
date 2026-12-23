@@ -6,6 +6,7 @@ package memory
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 )
 
@@ -81,9 +82,10 @@ func validatePolarity(p int) error {
 	return nil
 }
 
-// clamp01 clamps v to [0, 1] (importance range).
+// clamp01 clamps v to [0, 1] (importance range). NaN, which compares false to
+// everything and would break every later ranking and JSON export, becomes 0.
 func clamp01(v float32) float32 {
-	if v < 0 {
+	if !(v >= 0) {
 		return 0
 	}
 	if v > 1 {
@@ -95,6 +97,9 @@ func clamp01(v float32) float32 {
 // Float32Ptr returns a pointer to v — convenience for optional fields like
 // RememberOpts.Importance where nil means "unset".
 func Float32Ptr(v float32) *float32 { return &v }
+
+// isInstant reports whether t can be a stored timestamp (0 = unset).
+func isInstant(t float64) bool { return t >= 0 && !math.IsInf(t, 0) }
 
 // resolveValidity normalises and checks a validity interval, returning
 // (from, until).
@@ -112,8 +117,8 @@ func resolveValidity(validFrom, validUntil *float64) (float64, float64, error) {
 	if validUntil != nil {
 		vu = *validUntil
 	}
-	if vf < 0 || vu < 0 {
-		return 0, 0, validationErrorf("valid_from / valid_until must be >= 0")
+	if !isInstant(vf) || !isInstant(vu) {
+		return 0, 0, validationErrorf("valid_from / valid_until must be finite and >= 0")
 	}
 	if vf != 0 && vu != 0 && vu <= vf {
 		return 0, 0, validationErrorf(
@@ -121,6 +126,9 @@ func resolveValidity(validFrom, validUntil *float64) (float64, float64, error) {
 	}
 	return vf, vu, nil
 }
+
+// IsValidAt reports whether m was true at ts (see RememberOpts.ValidFrom).
+func IsValidAt(m Memory, ts float64) bool { return isValidAt(m, ts) }
 
 // isValidAt reports whether m was true at ts, over the half-open interval.
 func isValidAt(m Memory, ts float64) bool {

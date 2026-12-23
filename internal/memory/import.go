@@ -11,6 +11,8 @@ import (
 	"math"
 	"os"
 	"reflect"
+	"strings"
+	"unicode"
 
 	"github.com/google/uuid"
 	"github.com/nexusriot/ai-houkai-go/internal/vector"
@@ -110,8 +112,14 @@ func (s *MemoryStore) Import(ctx context.Context, path string, opts ImportOpts) 
 			srcModel, s.cfg.EmbeddingModel,
 		)
 	}
-	summary.VectorsRegenerated = modelMismatch
-	useVectors := !modelMismatch && srcDim > 0
+	regenerate := modelMismatch || opts.RegenerateVectors
+	summary.VectorsRegenerated = regenerate
+	if !opts.DryRun {
+		if err := s.refuseIfReadOnly(); err != nil {
+			return summary, err
+		}
+	}
+	useVectors := !regenerate && srcDim > 0
 
 	// Decode before writing so the error policy can check every collision,
 	// including repeated IDs inside the archive, without a partial import.
@@ -130,27 +138,27 @@ func (s *MemoryStore) Import(ctx context.Context, path string, opts ImportOpts) 
 		}
 		rows = append(rows, row)
 	}
+	ids := make([]string, 0, len(rows))
+	for _, row := range rows {
+		id, _ := row["id"].(string)
+		if id == "" {
+			meta, _ := row["meta"].(map[string]any)
+			id, _ = meta["id"].(string)
+		}
+		if id != "" {
+			ids = append(ids, id)
+		}
+	}
+	existing := map[string]Memory{}
+	if err := s.load(ctx, existing, ids); err != nil {
+		return summary, err
+	}
 	if opts.OnConflict == ImportErrorPolicy {
 		seen := map[string]bool{}
 		var collisions [][2]string
-		for _, row := range rows {
-			id, _ := row["id"].(string)
-			if id == "" {
-				meta, _ := row["meta"].(map[string]any)
-				id, _ = meta["id"].(string)
-			}
-			if id == "" {
-				continue
-			}
-			existing, err := s.GetByID(ctx, id)
-			if err == nil {
-				preview := existing.Text
-				if len(preview) > 80 {
-					preview = preview[:80]
-				}
-				collisions = append(collisions, [2]string{id, preview})
-			} else if !errors.Is(err, ErrNotFound) {
-				return summary, err
+		for _, id := range ids {
+			if m, ok := existing[id]; ok {
+				collisions = append(collisions, [2]string{id, clipRunes(m.Text, 80)})
 			} else if seen[id] {
 				collisions = append(collisions, [2]string{id, "(duplicate id within import file)"})
 			}
@@ -161,32 +169,37 @@ func (s *MemoryStore) Import(ctx context.Context, path string, opts ImportOpts) 
 		}
 	}
 
+	if !opts.DryRun {
+		// Otherwise every row would be refused on its own.
+		if err := s.ensureEmbedder(ctx); err != nil {
+			return summary, err
+		}
+	}
+
 	restore := s.AsActor("import")
 	defer restore()
 
-	var collisions [][2]string
-	renames := map[string]string{}
-	var writtenIDs []string
+	w := importWriter{s: s, opts: opts, useVectors: useVectors, summary: &summary,
+		existing: existing, renames: map[string]string{}}
 	for _, row := range rows {
-		if err := s.importOne(ctx, row, opts, useVectors, &summary, &collisions, renames, &writtenIDs); err != nil {
-			id, _ := row["id"].(string)
-			summary.Errors = append(summary.Errors, ImportRowError{ID: id, Msg: err.Error()})
+		if err := w.add(ctx, row); err != nil {
+			return summary, err
 		}
+	}
+	if err := w.flush(ctx); err != nil {
+		return summary, err
 	}
 
 	// A renamed row changes its id, but the rest of the file still references
 	// the old one — which now resolves to the pre-existing memory that caused
 	// the collision. Left alone, every such link (and superseded_by) silently
 	// points at an unrelated row, so re-point them at the rename target.
-	if len(renames) > 0 && !opts.DryRun {
-		if err := s.remapImportedRefs(ctx, writtenIDs, renames); err != nil {
+	if len(w.renames) > 0 && !opts.DryRun {
+		if err := s.remapImportedRefs(ctx, w.written, w.renames); err != nil {
 			summary.Errors = append(summary.Errors, ImportRowError{ID: "?", Msg: err.Error()})
 		}
 	}
 
-	if opts.OnConflict == ImportErrorPolicy && len(collisions) > 0 {
-		return summary, &ImportConflictError{Collisions: collisions}
-	}
 	return summary, nil
 }
 
@@ -194,11 +207,12 @@ func (s *MemoryStore) Import(ctx context.Context, path string, opts ImportOpts) 
 // renamed rows. Journaled as edits so state reconstruction sees the corrected
 // graph, not the pre-remap ids the import entries recorded.
 func (s *MemoryStore) remapImportedRefs(ctx context.Context, writtenIDs []string, renames map[string]string) error {
-	for _, mid := range writtenIDs {
-		mem, err := s.GetByID(ctx, mid)
-		if err != nil {
-			continue
-		}
+	mems, err := s.GetMany(ctx, writtenIDs)
+	if err != nil {
+		return err
+	}
+	var changes []change
+	for _, mem := range mems {
 		before := mem.ToDict()
 		changed := false
 		for i, l := range mem.Links {
@@ -214,118 +228,170 @@ func (s *MemoryStore) remapImportedRefs(ctx context.Context, writtenIDs []string
 		if !changed {
 			continue
 		}
-		if err := s.UpdateMemory(ctx, mem, false); err != nil {
-			return err
-		}
-		s.journalEntry("edit", mem.ID, before, mem.ToDict(),
-			map[string]any{"import_remap": true})
+		changes = append(changes, change{before, mem, map[string]any{"import_remap": true}})
 	}
-	return nil
+	_, err = s.writeChanges(ctx, changes)
+	return err
 }
 
-func (s *MemoryStore) importOne(
-	ctx context.Context,
-	row map[string]any,
-	opts ImportOpts,
-	useVectors bool,
-	summary *ImportSummary,
-	collisions *[][2]string,
-	renames map[string]string,
-	writtenIDs *[]string,
-) error {
+// importWriter files archive rows in batches.
+type importWriter struct {
+	s          *MemoryStore
+	opts       ImportOpts
+	useVectors bool
+	summary    *ImportSummary
+	existing   map[string]Memory // rows of the archive's ids that are in the store
+	renames    map[string]string
+	written    []string
+
+	pending []importRow
+	queued  map[string]bool
+}
+
+type importRow struct {
+	mem   Memory
+	vec   []float32 // nil = embed the text
+	count *int      // the summary field it counts towards
+	// before is the row it overwrites, so the journal still knows what it said.
+	before map[string]any
+}
+
+func (w *importWriter) fail(id string, err error) {
+	w.summary.Errors = append(w.summary.Errors, ImportRowError{ID: id, Msg: err.Error()})
+}
+
+// add decides what becomes of one row. A bad row is noted in the summary; an
+// error means the import cannot go on.
+func (w *importWriter) add(ctx context.Context, row map[string]any) error {
 	// `meta` carries the full ToDict() snapshot; row.id / row.text override.
 	meta, _ := row["meta"].(map[string]any)
 	if meta == nil {
 		meta = map[string]any{}
 	}
-	if id, ok := row["id"].(string); ok && id != "" {
-		meta["id"] = id
+	rowID, _ := row["id"].(string)
+	if rowID != "" {
+		meta["id"] = rowID
 	}
 	if txt, ok := row["text"].(string); ok && txt != "" {
 		meta["text"] = txt
 	}
-	mem := MemoryFromDict(meta)
-	if mem.ID == "" {
-		return fmt.Errorf("missing id")
+	if err := importProblem(meta); err != nil {
+		w.fail(rowID, err)
+		return nil
 	}
-
-	var vec []float32
-	if useVectors {
-		if raw, ok := row["vector"].([]any); ok {
-			vec = make([]float32, len(raw))
-			for i, x := range raw {
-				if f, ok := x.(float64); ok {
-					vec[i] = float32(f)
-				}
+	r := importRow{mem: imported(meta), count: &w.summary.Imported}
+	if raw, ok := row["vector"].([]any); ok && w.useVectors {
+		r.vec = make([]float32, len(raw))
+		for i, x := range raw {
+			if f, ok := x.(float64); ok {
+				r.vec[i] = float32(f)
 			}
 		}
 	}
 
-	existing, err := s.GetByID(ctx, mem.ID)
-	hasExisting := err == nil
-	if hasExisting {
-		switch opts.OnConflict {
-		case ImportSkip:
-			summary.Skipped++
-			return nil
-		case ImportErrorPolicy:
-			preview := existing.Text
-			if len(preview) > 80 {
-				preview = preview[:80]
-			}
-			*collisions = append(*collisions, [2]string{mem.ID, preview})
-			summary.Skipped++
-			return nil
-		case ImportRename:
-			oldID := mem.ID
-			mem.ID = uuid.NewString()
-			renames[oldID] = mem.ID
-			if !opts.DryRun {
-				if err := s.addImported(ctx, mem, vec); err != nil {
-					return err
-				}
-				*writtenIDs = append(*writtenIDs, mem.ID)
-			}
-			summary.Renamed++
-			return nil
-		case ImportOverwrite:
-			if !opts.DryRun {
-				// Backend.Add upserts; embed/validate before replacing the row.
-				if err := s.addImported(ctx, mem, vec); err != nil {
-					return err
-				}
-				*writtenIDs = append(*writtenIDs, mem.ID)
-			}
-			summary.Overwritten++
-			return nil
-		}
-	}
-
-	if !opts.DryRun {
-		if err := s.addImported(ctx, mem, vec); err != nil {
+	if w.queued[r.mem.ID] {
+		// The archive names this id twice: the first has to be settled.
+		if err := w.flush(ctx); err != nil {
 			return err
 		}
-		*writtenIDs = append(*writtenIDs, mem.ID)
 	}
-	summary.Imported++
+	if old, ok := w.existing[r.mem.ID]; ok {
+		switch w.opts.OnConflict {
+		case ImportRename:
+			oldID := r.mem.ID
+			r.mem.ID = uuid.NewString()
+			// A second copy of a tracked chunk is not part of the source.
+			r.mem.ChunkIndex = NoChunk
+			w.renames[oldID] = r.mem.ID
+			r.count = &w.summary.Renamed
+		case ImportOverwrite:
+			r.count, r.before = &w.summary.Overwritten, old.ToDict()
+		default: // skip; under the error policy nothing gets here
+			w.summary.Skipped++
+			return nil
+		}
+	}
+	if w.opts.DryRun {
+		*r.count++
+		return nil
+	}
+	if w.queued == nil {
+		w.queued = map[string]bool{}
+	}
+	w.pending, w.queued[r.mem.ID] = append(w.pending, r), true
+	if len(w.pending) >= embedBatch {
+		return w.flush(ctx)
+	}
 	return nil
 }
 
-func (s *MemoryStore) addImported(ctx context.Context, mem Memory, vec []float32) error {
-	// Record whether the FILE's vector was used before any re-embed, so the
-	// journal reflects reality (a re-embedded row is not "preserved").
-	vectorsPreserved := len(vec) > 0
-	if len(vec) == 0 {
-		// Re-embed from text.
-		vecs, err := s.embedder.Embed(ctx, []string{mem.Text})
-		if err != nil {
-			return fmt.Errorf("embed: %w", err)
+// flush embeds what has no vector and writes the pending rows.
+func (w *importWriter) flush(ctx context.Context) error {
+	rows := w.pending
+	w.pending, w.queued = nil, nil
+	var texts []string
+	for _, r := range rows {
+		if len(r.vec) == 0 {
+			texts = append(texts, r.mem.Text)
 		}
-		if len(vecs) != 1 {
-			return fmt.Errorf("embed: expected one vector, got %d", len(vecs))
-		}
-		vec = vecs[0]
 	}
+	vecs, refused, err := w.s.embedEach(ctx, texts)
+	if err != nil {
+		// Every row would fail the same way, and the import would end as a
+		// success without them.
+		return fmt.Errorf("import stopped: %w", err)
+	}
+	var items []vector.Item
+	var ready []importRow
+	var preserved []bool // the file's vector was used
+	next := 0
+	for _, r := range rows {
+		kept := len(r.vec) > 0
+		if !kept {
+			r.vec = vecs[next]
+			if err := refused[next]; err != nil {
+				w.fail(r.mem.ID, fmt.Errorf("embed: %w", err))
+				next++
+				continue
+			}
+			next++
+		}
+		if err := w.s.checkVector(r.vec); err != nil {
+			w.fail(r.mem.ID, err)
+			continue
+		}
+		if r.mem.Links == nil {
+			r.mem.Links = []Link{}
+		}
+		if r.mem.Tags == nil {
+			r.mem.Tags = []string{}
+		}
+		items = append(items, vector.Item{ID: r.mem.ID, Content: r.mem.Text, Embedding: r.vec,
+			Metadata: MemoryToMetadata(r.mem)})
+		ready, preserved = append(ready, r), append(preserved, kept)
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	// Backend.Add upserts, so an overwritten row is replaced in one step.
+	if err := w.s.backend.Add(ctx, items); err != nil {
+		for _, r := range ready {
+			w.fail(r.mem.ID, err)
+		}
+		return nil
+	}
+	for i, r := range ready {
+		w.s.journalEntry("import", r.mem.ID, r.before, r.mem.ToDict(), map[string]any{
+			"vectors_preserved": preserved[i],
+		})
+		*r.count++
+		w.existing[r.mem.ID] = r.mem
+		w.written = append(w.written, r.mem.ID)
+	}
+	return nil
+}
+
+func (s *MemoryStore) checkVector(vec []float32) error {
 	if len(vec) == 0 {
 		return fmt.Errorf("empty import vector")
 	}
@@ -337,23 +403,6 @@ func (s *MemoryStore) addImported(ctx context.Context, mem Memory, vec []float32
 			return fmt.Errorf("import vector must contain finite numbers")
 		}
 	}
-	if mem.Links == nil {
-		mem.Links = []Link{}
-	}
-	if mem.Tags == nil {
-		mem.Tags = []string{}
-	}
-	if err := s.backend.Add(ctx, []vector.Item{{
-		ID:        mem.ID,
-		Content:   mem.Text,
-		Embedding: vec,
-		Metadata:  MemoryToMetadata(mem),
-	}}); err != nil {
-		return err
-	}
-	s.journalEntry("import", mem.ID, nil, mem.ToDict(), map[string]any{
-		"vectors_preserved": vectorsPreserved,
-	})
 	return nil
 }
 
@@ -380,7 +429,8 @@ func (s *MemoryStore) Undo(ctx context.Context, e JournalEntry) (bool, error) {
 			return false, nil
 		}
 		mem := MemoryFromDict(e.Before)
-		vecs, err := s.embedder.Embed(ctx, []string{mem.Text})
+		mem.LastAccessed = nowFloat() // or decay would prune it again at once
+		vecs, err := s.embed(ctx, []string{mem.Text})
 		if err != nil {
 			return false, err
 		}
@@ -414,7 +464,7 @@ func (s *MemoryStore) Undo(ctx context.Context, e JournalEntry) (bool, error) {
 		// fields, and a journal round-trip changes JSON numeric types.
 		currentState := MemoryToMetadata(current)
 		afterState := MemoryToMetadata(MemoryFromDict(e.After))
-		for _, key := range []string{"last_accessed", "access_count"} {
+		for _, key := range []string{"last_accessed", "access_count", "chunk_index"} {
 			delete(currentState, key)
 			delete(afterState, key)
 		}
@@ -422,6 +472,8 @@ func (s *MemoryStore) Undo(ctx context.Context, e JournalEntry) (bool, error) {
 			return false, nil
 		}
 		restored := MemoryFromDict(e.Before)
+		restored.ChunkIndex = current.ChunkIndex
+		restored.LastAccessed, restored.AccessCount = current.LastAccessed, current.AccessCount
 		// Always re-embed: the edit may have changed the text, and
 		// re-embedding unchanged text is harmless (matches Python).
 		if err := s.UpdateMemory(ctx, restored, true); err != nil {
@@ -523,4 +575,107 @@ func (s *MemoryStore) Undo(ctx context.Context, e JournalEntry) (bool, error) {
 	}
 	// reflect / decay / import / export / undo themselves are not undoable.
 	return false, nil
+}
+
+// imported builds the memory of a checked archive row, filling in what an
+// archive written by hand leaves out.
+func imported(meta map[string]any) Memory {
+	m := MemoryFromDict(meta)
+	m.Importance = clamp01(m.Importance)
+	if m.CreatedAt == 0 {
+		m.CreatedAt = nowFloat()
+	}
+	if m.LastAccessed == 0 {
+		m.LastAccessed = nowFloat()
+	}
+	m.ContentHash = ContentHash(m.Text)
+	return m
+}
+
+// importProblem says why an archive row cannot be imported as it is. An
+// archive is caller-supplied, and numbers or shapes stored verbatim would
+// break ranking or addressing later.
+func importProblem(meta map[string]any) error {
+	id, _ := meta["id"].(string)
+	if strings.TrimSpace(id) == "" {
+		return fmt.Errorf("missing id")
+	}
+	if len([]rune(id)) > 128 || strings.ContainsAny(id, "/\\") || strings.ContainsFunc(id, unicode.IsSpace) {
+		return fmt.Errorf("id must be at most 128 characters, without slashes or whitespace")
+	}
+	if text, _ := meta["text"].(string); strings.TrimSpace(text) == "" {
+		return fmt.Errorf("text must be a non-empty string")
+	}
+	if v, ok := meta["chunk_index"]; ok && v != nil {
+		if f, isNum := v.(float64); !isNum || f != math.Trunc(f) || f < -1 || f > 1e12 {
+			return fmt.Errorf("chunk_index must be an integer of at least -1")
+		}
+	}
+	for name, choices := range map[string][]string{"type": MemoryTypes, "trust": TrustLevels} {
+		if v := meta[name]; v != nil && v != "" {
+			word, _ := v.(string)
+			if err := validateChoice(word, choices, name); err != nil {
+				return err
+			}
+		}
+	}
+	numbers := map[string]float64{}
+	for _, name := range []string{"importance", "polarity", "created_at", "last_accessed", "access_count",
+		"superseded_at", "expires_at", "valid_from", "valid_until"} {
+		v, isNum := meta[name].(float64)
+		if !isNum && meta[name] != nil {
+			return fmt.Errorf("%s must be a number", name)
+		}
+		if name != "polarity" && name != "importance" && !isInstant(v) {
+			return fmt.Errorf("%s must be >= 0", name)
+		}
+		numbers[name] = v
+	}
+	if p := numbers["polarity"]; p != -1 && p != 0 && p != 1 {
+		return fmt.Errorf("polarity must be -1, 0, or +1 — got %v", p)
+	}
+	from, until := numbers["valid_from"], numbers["valid_until"]
+	if _, _, err := resolveValidity(&from, &until); err != nil {
+		return err
+	}
+	if v := meta["tags"]; v != nil {
+		raw, isList := v.([]any)
+		tags := make([]string, len(raw))
+		for i, t := range raw {
+			tag, isStr := t.(string)
+			isList, tags[i] = isList && isStr, tag
+		}
+		if !isList {
+			return fmt.Errorf("tags must be a list of strings")
+		}
+		if err := validateTags(tags); err != nil {
+			return err
+		}
+	}
+	if v, ok := meta["idem_key"]; ok && v != nil {
+		if _, isStr := v.(string); !isStr {
+			return fmt.Errorf("idem_key must be a string")
+		}
+	}
+	if err := factProblem(meta); err != nil {
+		return err
+	}
+	if v, ok := meta["entities"]; ok && v != nil {
+		raw, isList := v.([]any)
+		if !isList {
+			return fmt.Errorf("entities must be a list of strings")
+		}
+		names := make([]string, len(raw))
+		for i, e := range raw {
+			name, isStr := e.(string)
+			if !isStr {
+				return fmt.Errorf("entities must be a list of strings")
+			}
+			names[i] = name
+		}
+		if _, err := checkEntities(names); err != nil {
+			return err
+		}
+	}
+	return nil
 }

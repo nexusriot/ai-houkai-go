@@ -2,22 +2,38 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"log"
 	"os"
 	"strings"
 
-	"github.com/mark3labs/mcp-go/server"
+	"github.com/nexusriot/ai-houkai-go/internal/capabilities"
 	"github.com/nexusriot/ai-houkai-go/internal/cli"
 	"github.com/nexusriot/ai-houkai-go/internal/embed"
+	"github.com/nexusriot/ai-houkai-go/internal/hooks"
 	"github.com/nexusriot/ai-houkai-go/internal/mcpserver"
 	"github.com/nexusriot/ai-houkai-go/internal/memory"
 	"github.com/nexusriot/ai-houkai-go/internal/vector"
 )
 
 func main() {
+	readOnly := flag.Bool("read-only", capabilities.ReadOnlyFromEnv(),
+		"offer only tools that change nothing (also: "+capabilities.ReadOnlyEnv+"=1)")
+	profileName := flag.String("profile", os.Getenv(capabilities.ProfileEnv),
+		"how many tools to offer: core, standard or full (also: "+capabilities.ProfileEnv+")")
+	flag.Parse()
+	profile, err := capabilities.CheckProfile(*profileName)
+	if err != nil {
+		log.Fatal(err)
+	}
+	hookCfg, err := hooks.LoadConfig()
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	// Use the same resolution chain as the CLI: defaults → /etc config →
-	// user config → env vars. CLI flags don't apply here (MCP runs headless).
+	// user config → env vars.
 	cfg := cli.ResolveConfig("", "")
 
 	var embedder embed.Embedder
@@ -50,21 +66,28 @@ func main() {
 	}
 	defer backend.Close()
 
-	// Warm up embedder to set dimensions.
-	if _, err := embedder.Embed(context.Background(), []string{"warmup"}); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: embed warmup failed: %v\n", err)
+	// Have a local model loaded by the time it is needed. A hosted one has
+	// nothing to load and would bill every session for this.
+	if local, ok := embedder.(*embed.OllamaEmbedder); ok {
+		go func() {
+			if _, err := local.Embed(context.Background(), []string{"warmup"}); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: embed warmup failed: %v\n", err)
+			}
+		}()
 	}
 
 	store := memory.NewMemoryStore(backend, embedder,
 		cli.StoreConfig(cfg, "mcp", envBool("AI_HOUKAI_AUTO_IMPORTANCE")))
 
-	s := mcpserver.New(store, cfg.StorePath, cfg.Collection)
+	if *readOnly {
+		store.EnterReadOnly()
+	}
 	mcpserver.SetSummarizerSpec(cfg.Summarizer)
 	// Schedule-gate the maintenance_tick tool with the configured intervals
 	// and state file (mirrors Python's config-driven MaintenanceScheduler).
 	mc, statePath := cli.MaintenanceRuntime(cfg)
 	mcpserver.SetMaintenance(mc, statePath)
-	if err := server.ServeStdio(s); err != nil {
+	if err := mcpserver.Serve(store, cfg.StorePath, cfg.Collection, profile, hookCfg); err != nil {
 		log.Fatalf("MCP server: %v", err)
 	}
 }

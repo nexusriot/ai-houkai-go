@@ -37,6 +37,14 @@ type JournalEntry struct {
 	Scope  string         `json:"scope,omitempty"`
 }
 
+// clipRunes is the first n characters of s.
+func clipRunes(s string, n int) string {
+	if r := []rune(s); len(r) > n {
+		return string(r[:n])
+	}
+	return s
+}
+
 // Summary returns a short human-readable description of the entry.
 func (e JournalEntry) Summary() string {
 	short := func(s string) string {
@@ -45,12 +53,7 @@ func (e JournalEntry) Summary() string {
 		}
 		return s
 	}
-	clip := func(s string) string {
-		if len(s) > 60 {
-			return s[:60]
-		}
-		return s
-	}
+	clip := func(s string) string { return clipRunes(s, 60) }
 	switch e.Op {
 	case "remember":
 		if e.After != nil {
@@ -132,7 +135,7 @@ func (j *Journal) Append(e JournalEntry) {
 		log.Printf("ai-houkai journal marshal: %v", err)
 		return
 	}
-	f, err := os.OpenFile(j.Path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := openPrivate(j.Path, os.O_APPEND)
 	if err != nil {
 		log.Printf("ai-houkai journal open: %v", err)
 		return
@@ -197,7 +200,7 @@ func (j *Journal) rotate() error {
 	}
 	defer src.Close()
 	tmp := archive + ".tmp"
-	dst, err := os.Create(tmp)
+	dst, err := openPrivate(tmp, os.O_TRUNC)
 	if err != nil {
 		return err
 	}
@@ -226,10 +229,11 @@ func (j *Journal) pruneArchives() {
 	cutoff := time.Now().Add(-time.Duration(j.KeepDays) * 24 * time.Hour)
 	// `-*.log` covers plain rotated files orphaned by a crash before
 	// compression finished, `-*.log.gz.tmp` half-written compressions.
+	stem = globEscape(stem)
 	for _, pattern := range []string{
 		stem + "-*.log.gz", stem + "-*.log", stem + "-*.log.gz.tmp",
 	} {
-		matches, _ := filepath.Glob(filepath.Join(dir, pattern))
+		matches, _ := filepath.Glob(filepath.Join(globEscape(dir), pattern))
 		for _, p := range matches {
 			st, err := os.Stat(p)
 			if err == nil && st.ModTime().Before(cutoff) {
@@ -262,12 +266,12 @@ func (j *Journal) Read(opts ReadOpts) ([]JournalEntry, error) {
 		// compressing and unlinking), the plain file wins: it is complete by
 		// construction, while the archive may be truncated and would
 		// double-count whatever did decompress.
-		plain, _ := filepath.Glob(filepath.Join(dir, stem+"-*.log"))
+		plain, _ := filepath.Glob(filepath.Join(globEscape(dir), globEscape(stem)+"-*.log"))
 		plainSet := make(map[string]bool, len(plain))
 		for _, p := range plain {
 			plainSet[p] = true
 		}
-		gz, _ := filepath.Glob(filepath.Join(dir, stem+"-*.log.gz"))
+		gz, _ := filepath.Glob(filepath.Join(globEscape(dir), globEscape(stem)+"-*.log.gz"))
 		for _, p := range gz {
 			if !plainSet[strings.TrimSuffix(p, ".gz")] {
 				files = append(files, p)

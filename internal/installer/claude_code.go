@@ -25,6 +25,11 @@ type ClaudeCodeInstaller struct {
 	ServerName   string
 	ExtraEnv     map[string]string
 	BinaryPath   string // path to ai-houkai-mcp binary; defaults to ResolveMCPCommand()
+
+	// HooksPath is the settings.json the hooks go in: hooks, unlike MCP
+	// servers, do live there.
+	HooksPath      string
+	HookBinaryPath string // path to ai-houkai-hook; defaults to ResolveHookCommand()
 }
 
 func DefaultInstaller() ClaudeCodeInstaller {
@@ -35,6 +40,7 @@ func DefaultInstaller() ClaudeCodeInstaller {
 		SettingsPath: filepath.Join(home, ".claude.json"),
 		ServerName:   "ai-houkai",
 		BinaryPath:   "ai-houkai-mcp",
+		HooksPath:    filepath.Join(home, ".claude", "settings.json"),
 	}
 }
 
@@ -48,13 +54,18 @@ func (i ClaudeCodeInstaller) buildMCPBlock() map[string]any {
 
 // Install writes / merges the MCP server entry into the config file.
 func (i ClaudeCodeInstaller) Install() (string, error) {
-	return mergeServerBlockStrict(i.SettingsPath, "mcpServers", i.ServerName,
-		i.buildMCPBlock())
+	return mergeServerBlock(i.SettingsPath, "mcpServers", i.ServerName,
+		i.buildMCPBlock(), nil)
 }
 
 // Verify returns true if the server entry exists in the config file.
 func (i ClaudeCodeInstaller) Verify() bool {
 	return hasServer(i.SettingsPath, "mcpServers", i.ServerName)
+}
+
+// RegisteredCommand is the program the config file starts, "" when none.
+func (i ClaudeCodeInstaller) RegisteredCommand() string {
+	return registeredCommand(i.SettingsPath, "mcpServers", i.ServerName)
 }
 
 // PrintConfig prints the MCP block for manual inspection.
@@ -70,4 +81,9 @@ func (i ClaudeCodeInstaller) PrintConfig() {
 // forty-one and had drifted from every other copy.
 func ClaudeMDSnippet() string {
 	return "## Memory (AI-Houkai MCP)\n\n" + MemoryGuide
+}
+
+// ClaudeMDHooksSnippet is ClaudeMDSnippet for an install with session hooks.
+func ClaudeMDHooksSnippet() string {
+	return "## Memory (AI-Houkai MCP)\n\n" + MemoryGuideHooks
 }

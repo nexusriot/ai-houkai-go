@@ -1,9 +1,11 @@
 package cli
 
 import (
-	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,12 +41,11 @@ func newRememberCmd() *cobra.Command {
 				text = args[0]
 			} else {
 				// Read from stdin (no positional arg, or --stdin given).
-				scanner := bufio.NewScanner(os.Stdin)
-				var lines []string
-				for scanner.Scan() {
-					lines = append(lines, scanner.Text())
+				raw, err := io.ReadAll(os.Stdin)
+				if err != nil {
+					return err
 				}
-				text = strings.Join(lines, "\n")
+				text = strings.ReplaceAll(string(raw), "\r\n", "\n")
 			}
 			text = strings.TrimRight(text, "\n")
 			if text == "" {
@@ -66,6 +67,9 @@ func newRememberCmd() *cobra.Command {
 			// else nil = unset → the store default from config applies.
 			var imp *float32
 			if cmd.Flags().Changed("importance") {
+				if math.IsNaN(float64(importance)) {
+					return fmt.Errorf("--importance must be a number")
+				}
 				imp = memory.Float32Ptr(importance)
 			} else if autoImportance || cfg.DefaultImportance.Auto {
 				imp = memory.Float32Ptr(memory.ScoreImportance(text, memory.MemoryType(memType), tags))
@@ -87,8 +91,7 @@ func newRememberCmd() *cobra.Command {
 			m, stored, conflicts, err := store.Remember(cmd.Context(), text, opts)
 			if err != nil {
 				if ce, ok := err.(*memory.ConflictError); ok {
-					fmt.Printf("not stored: %d conflict(s) detected (use --on-conflict to override)\n", len(ce.Conflicts))
-					return nil
+					return fmt.Errorf("not stored: %d conflict(s) detected (use --on-conflict to override)", len(ce.Conflicts))
 				}
 				return err
 			}
@@ -122,9 +125,9 @@ func newRememberCmd() *cobra.Command {
 
 func newRecallCmd() *cobra.Command {
 	var k int
-	var tag, memType, mode, source, since, until, minTrust string
+	var tag, memType, mode, source, since, until, minTrust, entity string
 	var minImp float32
-	var inclSup, inclExp bool
+	var inclSup, inclExp, sanitizeQuery bool
 
 	cmd := &cobra.Command{
 		Use:   "recall <query>",
@@ -152,6 +155,8 @@ func newRecallCmd() *cobra.Command {
 				Since:             sinceTS,
 				Until:             untilTS,
 				MinTrust:          memory.TrustLevel(minTrust),
+				SanitizeQuery:     sanitizeQuery,
+				Entity:            entity,
 			}
 			results, err := store.Recall(cmd.Context(), args[0], k, opts)
 			if err != nil {
@@ -166,6 +171,7 @@ func newRecallCmd() *cobra.Command {
 					Tags:         r.Tags,
 					Importance:   r.Importance,
 					Score:        r.Score,
+					Source:       r.Source,
 					CreatedAt:    r.CreatedAt,
 					SupersededBy: r.SupersededBy,
 				}
@@ -186,6 +192,9 @@ func newRecallCmd() *cobra.Command {
 	cmd.Flags().StringVar(&source, "source", "", "Filter by exact provenance string")
 	cmd.Flags().StringVar(&since, "since", "", "Only memories created at/after (ISO date, epoch, or '7d')")
 	cmd.Flags().StringVar(&until, "until", "", "Only memories created at/before (ISO date, epoch, or '7d')")
+	cmd.Flags().BoolVar(&sanitizeQuery, "sanitize-query", false,
+		"Reduce a pasted prompt to the question it contains before searching")
+	cmd.Flags().StringVar(&entity, "entity", "", "Only memories that mention this name")
 	return cmd
 }
 
@@ -248,6 +257,7 @@ func newListCmd() *cobra.Command {
 					Type:         string(m.Type),
 					Tags:         m.Tags,
 					Importance:   m.Importance,
+					Source:       m.Source,
 					CreatedAt:    m.CreatedAt,
 					SupersededBy: m.SupersededBy,
 				}
@@ -310,17 +320,25 @@ func newForgetCmd() *cobra.Command {
 				return nil
 			}
 			store := storeFromCtx(cmd.Context())
-			deleted := 0
+			var ids, missing []string
 			for _, id := range args {
-				ok, err := store.Forget(cmd.Context(), id)
-				if err != nil {
+				switch m, err := store.GetByID(cmd.Context(), id); {
+				case err == nil:
+					ids = append(ids, m.ID)
+				case errors.Is(err, memory.ErrNotFound):
+					missing = append(missing, id)
+				default:
 					return err
 				}
-				if ok {
-					deleted++
-				}
+			}
+			deleted, err := store.ForgetMany(cmd.Context(), ids)
+			if err != nil {
+				return err
 			}
 			fmt.Printf("Deleted %d/%d\n", deleted, len(args))
+			if len(missing) > 0 {
+				return fmt.Errorf("not found: %s", strings.Join(missing, ", "))
+			}
 			return nil
 		},
 	}
@@ -385,11 +403,24 @@ func newEditCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			_ = os.WriteFile(tmp.Name(), []byte(front), 0o600)
-			tmp.Close()
-			defer os.Remove(tmp.Name())
+			applied := false
+			defer func() {
+				if applied {
+					os.Remove(tmp.Name())
+				} else {
+					fmt.Fprintln(os.Stderr, "Your edit is kept in", tmp.Name())
+				}
+			}()
+			_, err = tmp.WriteString(front)
+			if cerr := tmp.Close(); err == nil {
+				err = cerr
+			}
+			if err != nil {
+				return err
+			}
 
-			c := exec.Command(editorCmd(cfg), tmp.Name())
+			editor := append(editorArgs(editorCmd(cfg)), tmp.Name())
+			c := exec.Command(editor[0], editor[1:]...)
 			c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
 			if err := c.Run(); err != nil {
 				return err
@@ -399,19 +430,29 @@ func newEditCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if !strings.Contains(string(raw), "---") {
+			edited := strings.ReplaceAll(string(raw), "\r\n", "\n")
+			if edited == front {
+				applied = true
+				fmt.Println("No changes.")
+				return nil
+			}
+			// The separator is a line of its own: a tag or source may hold "---".
+			frontPart, bodyPart, ok := strings.Cut(edited, "\n---\n")
+			if !ok {
 				return fmt.Errorf("missing '---' separator in edited file")
 			}
-			frontPart, bodyPart, _ := strings.Cut(string(raw), "---")
 			newText := strings.TrimSpace(bodyPart)
-			textChanged := newText != m.Text
+			textChanged := newText != strings.TrimSpace(m.Text)
 
 			// Parse front-matter into EditOpts, skipping comment lines. The
 			// body may contain markdown headings, so only the front matter
 			// drops '#' lines. store.Edit keeps the id, re-embeds when the
 			// text changed, preserves links / superseded_by / access
 			// tracking, and journals the change so `journal undo` works.
-			opts := memory.EditOpts{Text: &newText}
+			var opts memory.EditOpts
+			if textChanged {
+				opts.Text = &newText
+			}
 			for _, line := range strings.Split(frontPart, "\n") {
 				if strings.HasPrefix(line, "#") || !strings.Contains(line, ":") {
 					continue
@@ -425,9 +466,11 @@ func newEditCmd() *cobra.Command {
 						opts.Type = &mt
 					}
 				case "importance":
-					if f, err := strconv.ParseFloat(v, 32); err == nil {
-						opts.Importance = memory.Float32Ptr(float32(f))
+					f, err := strconv.ParseFloat(v, 32)
+					if err != nil || math.IsNaN(f) {
+						return fmt.Errorf("importance must be a number, got %q", v)
 					}
+					opts.Importance = memory.Float32Ptr(float32(f))
 				case "tags":
 					tags := []string{}
 					for _, t := range strings.Split(v, ",") {
@@ -440,15 +483,18 @@ func newEditCmd() *cobra.Command {
 					src := v
 					opts.Source = &src
 				case "polarity":
-					if n, err := strconv.Atoi(v); err == nil {
-						opts.Polarity = &n
+					n, err := strconv.Atoi(v)
+					if err != nil {
+						return fmt.Errorf("polarity must be -1, 0 or 1, got %q", v)
 					}
+					opts.Polarity = &n
 				}
 			}
 
 			if _, err := store.Edit(cmd.Context(), m.ID, opts); err != nil {
 				return err
 			}
+			applied = true
 			if textChanged {
 				fmt.Printf("Updated (re-embedded) → %s\n", fmtID(m.ID))
 			} else {
@@ -532,6 +578,9 @@ func newBumpCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("invalid importance delta %q: %w", delta, err)
 			}
+			if math.IsNaN(newVal) {
+				return fmt.Errorf("invalid importance delta %q", delta)
+			}
 			// store.Edit clamps to [0, 1] and journals the change so
 			// `journal undo` can reverse it.
 			m, err = store.Edit(cmd.Context(), m.ID,
@@ -605,6 +654,7 @@ func newNeighborsCmd() *cobra.Command {
 					Type:       string(r.Type),
 					Tags:       r.Tags,
 					Importance: r.Importance,
+					Source:     r.Source,
 					CreatedAt:  r.CreatedAt,
 				}
 			}
@@ -760,10 +810,20 @@ than untouched ones of equal importance and age. Memories whose type is in
 --protect-type are never pruned regardless of score.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			store := storeFromCtx(cmd.Context())
-			// Default protected types from config when the flag is unset.
-			protect := protectTypes
+			// Defaults come from the config when a flag is unset, so this prunes
+			// what the daemon would.
+			set, protect := cfgFromCtx(cmd.Context()).Maintenance.Decay, protectTypes
 			if !cmd.Flags().Changed("protect-type") {
-				protect = cfgFromCtx(cmd.Context()).Maintenance.Decay.ProtectTypes
+				protect = set.ProtectTypes
+			}
+			if !cmd.Flags().Changed("decay-rate") {
+				decayRate = set.DecayRate
+			}
+			if !cmd.Flags().Changed("min-score") {
+				minScore = set.MinScore
+			}
+			if !cmd.Flags().Changed("frequency-weight") {
+				frequencyWeight = set.FrequencyWeight
 			}
 			protectMT := make([]memory.MemoryType, len(protect))
 			for i, t := range protect {
@@ -803,12 +863,12 @@ than untouched ones of equal importance and age. Memories whose type is in
 	}
 	cmd.Flags().BoolVar(&apply, "apply", false, "Actually delete (default: dry-run)")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Skip the confirmation prompt when applying")
-	cmd.Flags().Float32Var(&decayRate, "decay-rate", 0.1, "Decay rate λ")
-	cmd.Flags().Float32Var(&minScore, "min-score", 0.05, "Prune threshold")
+	cmd.Flags().Float32Var(&decayRate, "decay-rate", 0.1, "Decay rate λ (default from [maintenance.decay])")
+	cmd.Flags().Float32Var(&minScore, "min-score", 0.05, "Prune threshold (default from [maintenance.decay])")
 	cmd.Flags().StringSliceVar(&protectTypes, "protect-type", []string{"procedural"},
 		"Memory types never pruned regardless of score (repeatable; default from [maintenance.decay])")
 	cmd.Flags().Float32Var(&frequencyWeight, "frequency-weight", 0.0,
-		"Reinforcement: how strongly recall count resists decay (0 = off)")
+		"Reinforcement: how strongly recall count resists decay (0 = off; default from [maintenance.decay])")
 	return cmd
 }
 
@@ -883,7 +943,10 @@ func newReflectCmd() *cobra.Command {
 			if spec != "" {
 				fmt.Printf("Summarizer: %s\n", spec)
 			}
-			mode := reflectpkg.ConsolidateModeFromString(consolidate)
+			mode, err := reflectpkg.ParseConsolidateMode(consolidate)
+			if err != nil {
+				return err
+			}
 			// Hard consolidation permanently deletes sources — confirm first.
 			if apply && mode == reflectpkg.ConsolidateHard && !yes {
 				if !Confirm("Hard-consolidate will permanently delete source episodics. Continue?") {
@@ -911,7 +974,7 @@ func newReflectCmd() *cobra.Command {
 				if apply {
 					prefix = "[created]"
 				}
-				fmt.Printf("%s %s  %.2f  %s\n", prefix, fmtID(m.ID), m.Importance, m.Text[:min(60, len(m.Text))])
+				fmt.Printf("%s %s  %.2f  %s\n", prefix, fmtID(m.ID), m.Importance, truncate(oneLine.Replace(m.Text), 60))
 			}
 			if !apply {
 				fmt.Printf("\n%d reflection(s) would be created. Use --apply to persist.\n", len(created))
@@ -1011,6 +1074,9 @@ func newImportCmd() *cobra.Command {
 				}
 				fmt.Fprintf(os.Stderr, "  ! %s: %s\n", e.ID, e.Msg)
 			}
+			if n := len(summary.Errors); n > 0 {
+				return fmt.Errorf("%d row(s) were not imported", n)
+			}
 			return nil
 		},
 	}
@@ -1023,9 +1089,10 @@ func newImportCmd() *cobra.Command {
 
 func newInfoCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "info <path>",
-		Short: "Inspect an .ahkai file header without touching the store",
-		Args:  cobra.ExactArgs(1),
+		Use:         "info <path>",
+		Annotations: withoutStore,
+		Short:       "Inspect an .ahkai file header without touching the store",
+		Args:        cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			hdr, count, err := memory.PeekExportHeader(args[0])
 			if err != nil {
@@ -1265,10 +1332,16 @@ func newStatsCmd() *cobra.Command {
 
 func newConfigCmd() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "config",
-		Short: "Show resolved configuration and config-file search paths",
+		Use:         "config",
+		Annotations: withoutStore,
+		Short:       "Show resolved configuration and config-file search paths",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg := cfgFromCtx(cmd.Context())
+			for _, key := range []*string{&cfg.OpenAIKey, &cfg.DOKey} {
+				if *key != "" {
+					*key = "(set)"
+				}
+			}
 
 			fmt.Println("Resolved configuration:")
 			b, _ := json.MarshalIndent(cfg, "  ", "  ")
@@ -1295,11 +1368,4 @@ func containsTag(tags []string, tag string) bool {
 		}
 	}
 	return false
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }

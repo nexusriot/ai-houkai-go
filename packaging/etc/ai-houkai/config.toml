@@ -73,3 +73,30 @@ do_model = "qwen3-embedding-0.6b"
 #
 # Editor used by `houkai edit`. Empty = honour $EDITOR, then fall back to nano.
 editor = ""
+
+# Record the names (people, projects, tools) each new memory mentions, for
+# filtering and automatic links. Env override: AI_HOUKAI_AUTO_ENTITIES.
+auto_entities = false
+
+# Tables must stay below the settings above.
+
+# [maintenance.autolink]
+# apply = false              # true: each tick links memories that share names
+
+# Claude Code session hooks (`houkai install --hooks`).
+# [hooks]
+# enabled             = true
+# save_interval       = 15      # your messages between checkpoints
+# checkpoint          = true
+# ingest_transcript   = false   # true: also store the conversation itself
+# wakeup              = true
+# wakeup_token_budget = 400
+# wakeup_max_age_days = 7
+# toast               = false   # say when a checkpoint was saved
+# agent               = ""      # diary name; empty = the client's name
+# spool_interval      = 30      # seconds between a server's passes
+
+# Model for topics, source cards and fact normalisation. Env: AI_HOUKAI_LLM.
+# [llm]
+# model          = "ollama:llama3.1"
+# allow_external = false        # true: memory text may leave this machine

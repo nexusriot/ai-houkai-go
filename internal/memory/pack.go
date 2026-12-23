@@ -7,6 +7,10 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/nexusriot/ai-houkai-go/internal/cards"
+	"github.com/nexusriot/ai-houkai-go/internal/fence"
 )
 
 // PackedMemory is a memory selected for a context pack, with its token cost.
@@ -50,6 +54,9 @@ type PackResult struct {
 	Budget           int               `json:"budget"`
 	Truncated        bool              `json:"truncated"` // true if ranked candidates were dropped to fit
 	CompressedGroups []CompressedGroup `json:"compressed_groups,omitempty"`
+	Fenced           bool              `json:"fenced"`            // the block is wrapped in a content tag
+	OverheadTokens   int               `json:"overhead_tokens"`   // header, notice and tags: not in UsedTokens
+	Queries          []string          `json:"queries,omitempty"` // AutoContextPack only
 }
 
 // IDs returns the packed memory ids in rank order.
@@ -66,7 +73,7 @@ func (p PackResult) IDs() []string {
 // callers wanting exact counts pass their own TokenCounter. Uses round-half-to-
 // even (like Python's round()) so packing decisions match the reference port.
 func EstimateTokens(text string) int {
-	n := int(math.RoundToEven(float64(len(text)) / 4.0))
+	n := int(math.RoundToEven(float64(utf8.RuneCountInString(text)) / 4.0))
 	if n < 1 {
 		return 1
 	}
@@ -123,6 +130,18 @@ type PackOpts struct {
 	IncludePinned bool
 	// AsOf packs what was TRUE at a past moment (see RecallOpts.AsOf).
 	AsOf float64
+
+	// SanitizeQuery, Entity and Context forward to Recall. With Context, hits
+	// whose windows meet are packed as one entry in source order.
+	SanitizeQuery bool
+	Entity        string
+	Context       int
+	// ExcludeTags leaves out memories carrying any of these tags. nil means
+	// source cards when Expand follows derived_from links, else none.
+	ExcludeTags []string
+	// Fence wraps recalled material in a tag that marks it as data, with only
+	// pinned trusted memories outside it.
+	Fence bool
 }
 
 const defaultPackHeader = "## Relevant memory"
@@ -151,6 +170,10 @@ func (s *MemoryStore) RecallPack(ctx context.Context, query string, opts PackOpt
 		header = *opts.Header
 	}
 
+	if opts.ExcludeTags == nil && opts.Expand != nil && contains(opts.Expand.Rels, RelDerivedFrom) {
+		opts.ExcludeTags = []string{cards.Tag}
+	}
+
 	ranked, err := s.Recall(ctx, query, opts.MaxItems, RecallOpts{
 		Type:              opts.Type,
 		Tag:               opts.Tag,
@@ -171,19 +194,24 @@ func (s *MemoryStore) RecallPack(ctx context.Context, query string, opts PackOpt
 		LexicalIndex:      opts.LexicalIndex,
 		MinTrust:          opts.MinTrust,
 		AsOf:              opts.AsOf,
+		SanitizeQuery:     opts.SanitizeQuery,
+		Entity:            opts.Entity,
+		Context:           opts.Context,
+		ExcludeTags:       opts.ExcludeTags,
 	})
 	if err != nil {
 		return PackResult{}, err
 	}
 	if opts.IncludePinned {
-		ranked, err = s.prependPinned(ctx, ranked, opts.MinTrust)
+		ranked, err = s.prependPinned(ctx, ranked, opts.MinTrust, opts.AsOf)
 		if err != nil {
 			return PackResult{}, err
 		}
 	}
 
-	return packRanked(ranked, opts.TokenBudget, countFn, header,
-		opts.Compress, opts.CompressThreshold, opts.CompressMinGroup), nil
+	return packRanked(ranked, packSpec{budget: opts.TokenBudget, countFn: countFn, header: header,
+		compress: opts.Compress, compressThreshold: opts.CompressThreshold,
+		compressMinGroup: opts.CompressMinGroup, fence: opts.Fence, runs: opts.Context > 0}), nil
 }
 
 // DefaultTokenBudget is the budget the CLI, HTTP and MCP surfaces use when the
@@ -195,36 +223,75 @@ const DefaultTokenBudget = 800
 // packRanked greedily packs already-ranked (memory, score) results to a token
 // budget, optionally compressing budget-dropped candidates into summary lines.
 // Shared by RecallPack and AutoContextPack (mirrors Python's _pack_ranked).
-func packRanked(ranked []MemoryWithScore, budget int, countFn func(string) int, header string,
-	compress bool, compressThreshold float32, compressMinGroup int) PackResult {
-
-	if compressThreshold == 0 {
-		compressThreshold = 0.30
+func packRanked(ranked []MemoryWithScore, o packSpec) PackResult {
+	budget, countFn := o.budget, o.countFn
+	if o.compressThreshold == 0 {
+		o.compressThreshold = 0.30
 	}
-	if compressMinGroup == 0 {
-		compressMinGroup = 2
+	if o.compressMinGroup == 0 {
+		o.compressMinGroup = 2
 	}
 
 	var items []PackedMemory
 	var dropped []MemoryWithScore
+	var standing, parts []string
 	used := 0
 	truncated := false
-	for _, r := range ranked {
-		line := packLine(r.Memory)
-		cost := countFn(line)
-		if used+cost > budget {
-			truncated = true
-			dropped = append(dropped, r) // a smaller, lower-ranked item may still fit
-			continue
+	var runs [][]MemoryWithScore
+	if o.runs {
+		runs = groupRuns(ranked)
+	} else {
+		for i := range ranked {
+			runs = append(runs, ranked[i:i+1])
 		}
-		items = append(items, PackedMemory{Memory: r.Memory, Score: r.Score, Tokens: cost})
-		used += cost
+	}
+	for _, run := range runs {
+		stands := false
+		for _, r := range run {
+			stands = stands || o.fence && isStanding(r.Memory)
+		}
+		if o.runs && !stands {
+			if line := packRun(run); line != "" {
+				if cost := countFn(line); used+cost <= budget {
+					parts = append(parts, line)
+					used += cost
+					for i, r := range run {
+						if i > 0 {
+							cost = 0
+						}
+						items = append(items, PackedMemory{Memory: r.Memory, Score: r.Score, Tokens: cost})
+					}
+					continue
+				}
+				truncated = true
+			}
+		}
+		for _, r := range run {
+			// Only a memory that is pinned AND trusted may speak outside the
+			// fence: pinning alone must not promote text of doubtful origin to
+			// an instruction.
+			stands := o.fence && isStanding(r.Memory)
+			line := packLine(r.Memory, stands)
+			cost := countFn(line)
+			if used+cost > budget {
+				truncated = true
+				dropped = append(dropped, r) // a smaller, lower-ranked item may still fit
+				continue
+			}
+			items = append(items, PackedMemory{Memory: r.Memory, Score: r.Score, Tokens: cost})
+			if stands {
+				standing = append(standing, line)
+			} else {
+				parts = append(parts, line)
+			}
+			used += cost
+		}
 	}
 
 	var compressedGroups []CompressedGroup
-	if compress && len(dropped) > 0 {
-		for _, group := range clusterByJaccard(dropped, compressThreshold, compressMinGroup) {
-			line := "- (compressed) " + compressGroup(group)
+	if o.compress && len(dropped) > 0 {
+		for _, group := range clusterByJaccard(dropped, o.compressThreshold, o.compressMinGroup) {
+			line := "- (compressed)" + trustMark(group) + " " + compressGroup(group)
 			cost := countFn(line)
 			if used+cost <= budget {
 				compressedGroups = append(compressedGroups, CompressedGroup{
@@ -235,31 +302,88 @@ func packRanked(ranked []MemoryWithScore, budget int, countFn func(string) int, 
 		}
 	}
 
-	text := ""
-	if len(items) > 0 || len(compressedGroups) > 0 {
-		parts := make([]string, 0, len(items)+len(compressedGroups))
-		for _, p := range items {
-			parts = append(parts, packLine(p.Memory))
-		}
-		for _, cg := range compressedGroups {
-			parts = append(parts, cg.Text)
-		}
+	for _, cg := range compressedGroups {
+		parts = append(parts, cg.Text)
+	}
+	var sections, scaffold []string
+	if len(standing) > 0 {
+		sections = append(sections, fence.StandingHeader+"\n"+strings.Join(standing, "\n"))
+		scaffold = append(scaffold, fence.StandingHeader)
+	}
+	if len(parts) > 0 {
 		body := strings.Join(parts, "\n")
-		if header != "" {
-			text = header + "\n" + body
-		} else {
-			text = body
+		switch {
+		case o.fence:
+			sections = append(sections, fence.Block(o.header, body))
+			scaffold = append(scaffold, fence.Block(o.header, ""))
+		case o.header != "":
+			sections = append(sections, o.header+"\n"+body)
+			scaffold = append(scaffold, o.header)
+		default:
+			sections = append(sections, body)
 		}
+	}
+	overhead := 0
+	for _, text := range scaffold {
+		overhead += countFn(text)
 	}
 
 	return PackResult{
 		Items:            items,
-		Text:             text,
+		Text:             strings.Join(sections, "\n\n"),
 		UsedTokens:       used,
 		Budget:           budget,
 		Truncated:        truncated,
 		CompressedGroups: compressedGroups,
+		Fenced:           o.fence && len(parts) > 0,
+		OverheadTokens:   overhead,
 	}
+}
+
+type packSpec struct {
+	budget            int
+	countFn           func(string) int
+	header            string
+	compress          bool
+	compressThreshold float32
+	compressMinGroup  int
+	fence             bool
+	runs              bool // hits carry their neighbouring chunks
+}
+
+// isStanding: a standing instruction is pinned, and from the principal.
+func isStanding(m Memory) bool { return m.Pinned && TrustOrDefault(m.Trust) == TrustTrusted }
+
+// packRun renders hits and their neighbours as one entry, in source order; ""
+// when there is nothing around a single hit.
+func packRun(run []MemoryWithScore) string {
+	var trust []TrustLevel
+	for _, m := range run {
+		if m.Around == nil || m.ChunkIndex < 0 {
+			return ""
+		}
+		// A doubtful neighbour marks the entry, whatever the hit itself is.
+		trust = append(trust, m.Trust)
+		for _, c := range m.Around.all() {
+			trust = append(trust, c.Trust)
+		}
+	}
+	lines := runLines(run)
+	if len(lines) < 2 {
+		return ""
+	}
+	mark := ""
+	if worst := WorstTrust(trust...); worst != TrustTrusted {
+		mark = " [" + string(worst) + "]"
+	}
+	out := make([]string, len(lines))
+	for i, l := range lines {
+		out[i] = indentRest(l.text)
+		if l.hit {
+			out[i] = "▸ " + out[i]
+		}
+	}
+	return fmt.Sprintf("- (%s)%s %s", run[0].Type, mark, strings.Join(out, "\n  "))
 }
 
 // packLine renders one packed memory.
@@ -267,9 +391,9 @@ func packRanked(ranked []MemoryWithScore, budget int, countFn func(string) int, 
 // An untrusted origin is marked inline: the packed block goes straight into a
 // model's context, and a fact scraped from a page should not be
 // indistinguishable there from one the user stated.
-func packLine(m Memory) string {
+func packLine(m Memory, standing bool) string {
 	var marks []string
-	if m.Pinned {
+	if m.Pinned && !standing { // the section header already says so
 		marks = append(marks, "pinned")
 	}
 	if t := TrustOrDefault(m.Trust); t != TrustTrusted {
@@ -279,7 +403,23 @@ func packLine(m Memory) string {
 	if len(marks) > 0 {
 		suffix = " [" + strings.Join(marks, ", ") + "]"
 	}
-	return fmt.Sprintf("- (%s)%s %s", m.Type, suffix, m.Text)
+	return fmt.Sprintf("- (%s)%s %s", m.Type, suffix, indentRest(m.Text))
+}
+
+// indentRest keeps the later lines of a memory from passing for entries, or
+// marks, of their own.
+func indentRest(text string) string { return strings.ReplaceAll(text, "\n", "\n  ") }
+
+// trustMark marks a line made of several memories by the least trusted.
+func trustMark(mems []Memory) string {
+	trust := make([]TrustLevel, len(mems))
+	for i, m := range mems {
+		trust[i] = m.Trust
+	}
+	if worst := WorstTrust(trust...); worst != TrustTrusted {
+		return " [" + string(worst) + "]"
+	}
+	return ""
 }
 
 // jaccardSim is the token-set Jaccard similarity of two texts.
@@ -348,7 +488,7 @@ func compressGroup(mems []Memory) string {
 		if i >= 3 {
 			break
 		}
-		snippet := strings.TrimSpace(strings.SplitN(m.Text, ".", 2)[0])
+		snippet := strings.Join(strings.Fields(strings.SplitN(m.Text, ".", 2)[0]), " ")
 		if snippet != "" {
 			snippets = append(snippets, snippet)
 		}
@@ -365,11 +505,19 @@ func compressGroup(mems []Memory) string {
 // metadata key and do not match — which is correct, since an absent key means
 // not pinned.
 func (s *MemoryStore) PinnedMemories(ctx context.Context) ([]Memory, error) {
+	return s.pinnedAt(ctx, 0)
+}
+
+// pinnedAt is PinnedMemories for what was true at asOf, or now when it is 0.
+func (s *MemoryStore) pinnedAt(ctx context.Context, asOf float64) ([]Memory, error) {
 	items, err := s.backend.SearchMetadata(ctx, map[string]string{"pinned": "true"}, 0)
 	if err != nil {
 		return nil, err
 	}
 	now := nowFloat()
+	if asOf == 0 {
+		asOf = now
+	}
 	out := make([]Memory, 0, len(items))
 	for _, it := range items {
 		m := MetadataToMemory(it.ID, it.Content, it.Metadata)
@@ -377,6 +525,9 @@ func (s *MemoryStore) PinnedMemories(ctx context.Context) ([]Memory, error) {
 			continue
 		}
 		if m.ExpiresAt > 0 && m.ExpiresAt <= now {
+			continue
+		}
+		if !isValidAt(m, asOf) {
 			continue
 		}
 		out = append(out, m)
@@ -391,8 +542,8 @@ func (s *MemoryStore) PinnedMemories(ctx context.Context) ([]Memory, error) {
 // instruction is included *because* it is pinned, not because it matched.
 // Already-ranked pinned memories are moved rather than duplicated.
 func (s *MemoryStore) prependPinned(ctx context.Context, ranked []MemoryWithScore,
-	minTrust TrustLevel) ([]MemoryWithScore, error) {
-	mems, err := s.PinnedMemories(ctx)
+	minTrust TrustLevel, asOf float64) ([]MemoryWithScore, error) {
+	mems, err := s.pinnedAt(ctx, asOf)
 	if err != nil {
 		return ranked, err
 	}
@@ -411,8 +562,8 @@ func (s *MemoryStore) prependPinned(ctx context.Context, ranked []MemoryWithScor
 		pinnedIDs[m.ID] = true
 	}
 	var top float32 = 1.0
-	for _, r := range ranked {
-		if r.Score > top {
+	for i, r := range ranked {
+		if i == 0 || r.Score > top {
 			top = r.Score
 		}
 	}

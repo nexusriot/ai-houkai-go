@@ -12,8 +12,11 @@
 //     bullets, noise). A short *fragment* of a split paragraph is folded
 //     into a neighbour instead, because it is content rather than noise.
 //
-// Deterministic and dependency-free; embedding and storage happen at the
-// caller (one Remember per chunk).
+// ChunkExchanges splits a conversation instead: one chunk per question and its
+// answer, so a retrieved chunk always shows what was asked.
+//
+// Deterministic; embedding and storage happen at the caller. Lengths are in
+// characters, not bytes.
 package ingest
 
 import (
@@ -61,21 +64,18 @@ const runawayFactor = 4
 // then pieces of at most maxChars, split at whitespace where possible (a word
 // longer than maxChars is sliced).
 func breakRunaway(sent string, maxChars int) []string {
-	if maxChars <= 0 || len(sent) <= maxChars*runawayFactor {
+	if maxChars <= 0 || runeLen(sent) <= maxChars*runawayFactor {
 		return []string{sent}
 	}
 	var pieces []string
 	current := ""
 	for _, word := range strings.Fields(sent) {
-		for len(word) > maxChars {
+		for runeLen(word) > maxChars {
 			if current != "" {
 				pieces = append(pieces, current)
 				current = ""
 			}
-			cut := maxChars // never split a UTF-8 sequence
-			for cut > 1 && !utf8.RuneStart(word[cut]) {
-				cut--
-			}
+			cut := runeOffset(word, maxChars)
 			pieces = append(pieces, word[:cut])
 			word = word[cut:]
 		}
@@ -83,7 +83,7 @@ func breakRunaway(sent string, maxChars int) []string {
 		if current != "" {
 			candidate = current + " " + word
 		}
-		if len(candidate) <= maxChars {
+		if runeLen(candidate) <= maxChars {
 			current = candidate
 		} else {
 			pieces = append(pieces, current)
@@ -112,7 +112,7 @@ func splitLong(paragraph string, maxChars, minChars int) []string {
 		if current != "" {
 			candidate = current + " " + sent
 		}
-		if len(candidate) <= maxChars || current == "" {
+		if runeLen(candidate) <= maxChars || current == "" {
 			current = candidate
 		} else {
 			chunks = append(chunks, current)
@@ -131,14 +131,14 @@ func splitLong(paragraph string, maxChars, minChars int) []string {
 
 	var folded []string
 	for _, chunk := range chunks {
-		if len(folded) > 0 && len(chunk) < minChars {
+		if len(folded) > 0 && runeLen(chunk) < minChars {
 			folded[len(folded)-1] += " " + chunk
 		} else {
 			folded = append(folded, chunk)
 		}
 	}
 	// A runt in first position has no predecessor to join, so fold it forward.
-	if len(folded) > 1 && len(folded[0]) < minChars {
+	if len(folded) > 1 && runeLen(folded[0]) < minChars {
 		folded[1] = folded[0] + " " + folded[1]
 		folded = folded[1:]
 	}
@@ -153,6 +153,23 @@ func ChunkText(text string, maxChars, minChars int) []string {
 	if minChars <= 0 {
 		minChars = 30
 	}
+	return chunkText(text, maxChars, minChars)
+}
+
+func runeLen(s string) int { return utf8.RuneCountInString(s) }
+
+// runeOffset is the byte offset of the n-th character of s.
+func runeOffset(s string, n int) int {
+	for i := range s {
+		if n == 0 {
+			return i
+		}
+		n--
+	}
+	return len(s)
+}
+
+func chunkText(text string, maxChars, minChars int) []string {
 	normalized := strings.ReplaceAll(text, "\r\n", "\n")
 	var blocks []string
 	for _, b := range blankLine.Split(normalized, -1) {
@@ -186,7 +203,7 @@ func ChunkText(text string, maxChars, minChars int) []string {
 
 	var chunks []string
 	for _, block := range merged {
-		if len(block) <= maxChars {
+		if runeLen(block) <= maxChars {
 			chunks = append(chunks, block)
 		} else {
 			chunks = append(chunks, splitLong(block, maxChars, minChars)...)
@@ -195,7 +212,7 @@ func ChunkText(text string, maxChars, minChars int) []string {
 
 	var out []string
 	for _, c := range chunks {
-		if len(c) >= minChars {
+		if runeLen(c) >= minChars {
 			out = append(out, c)
 		}
 	}

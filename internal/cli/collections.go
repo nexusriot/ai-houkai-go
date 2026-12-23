@@ -9,9 +9,12 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"sort"
 
+	"github.com/nexusriot/ai-houkai-go/internal/memory"
 	"github.com/spf13/cobra"
 )
 
@@ -115,12 +118,40 @@ func newCollectionsDeleteCmd() *cobra.Command {
 			if err := backend.DeleteCollection(name); err != nil {
 				return err
 			}
+			path := cfgFromCtx(cmd.Context()).StorePath
+			memory.DeleteEmbedderRecord(path, name)
+			if err := memory.DeleteLedger(path, name); err != nil {
+				return err
+			}
+			if err := os.Remove(memory.AutolinksPath(path, name)); err != nil && !os.IsNotExist(err) {
+				return err
+			}
 			fmt.Printf("Deleted collection %q (%d memories).\n", name, count)
 			return nil
 		},
 	}
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Skip confirmation")
 	return cmd
+}
+
+// copyIfMissing copies a file that exists to a place where none does.
+func copyIfMissing(src, dst string) error {
+	data, err := os.ReadFile(src)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if os.IsExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	return errors.Join(err, f.Close())
 }
 
 func newCollectionsCopyCmd() *cobra.Command {
@@ -141,10 +172,18 @@ DST is created if missing; existing DST ids are overwritten.`,
 			if src == dst {
 				return fmt.Errorf("SRC and DST are the same collection")
 			}
-			total := backend.ListCollections()[src]
+			counts := backend.ListCollections()
+			total := counts[src]
 			if total == 0 {
 				fmt.Printf("Collection %q is empty — nothing to copy.\n", src)
 				return nil
+			}
+			path := cfgFromCtx(cmd.Context()).StorePath
+			if counts[dst] > 0 {
+				if have, want, differ := memory.EmbeddersDiffer(path, dst, src); differ {
+					return fmt.Errorf("refusing to mix embedders: %q holds %q vectors and %q holds %q",
+						dst, have, src, want)
+				}
 			}
 			if !yes && !Confirm(fmt.Sprintf("Copy %d memories %q → %q?", total, src, dst)) {
 				fmt.Println("Aborted.")
@@ -153,6 +192,21 @@ DST is created if missing; existing DST ids are overwritten.`,
 			copied, err := backend.CopyCollection(cmd.Context(), src, dst)
 			if err != nil {
 				return err
+			}
+			// The vectors were copied, not recomputed, so the record of which
+			// model wrote them has to travel with them.
+			memory.CopyEmbedderRecord(path, src, dst)
+			id, err := backend.CollectionID(dst, true)
+			if err != nil {
+				return err
+			}
+			if err := memory.CopyLedger(path, src, dst, id); err != nil {
+				return err
+			}
+			for _, locate := range []func(string, string) string{memory.AutolinksPath, memory.EntityRegistryPath} {
+				if err := copyIfMissing(locate(path, src), locate(path, dst)); err != nil {
+					return err
+				}
 			}
 			fmt.Printf("Copied %d memories %q → %q.\n", copied, src, dst)
 			return nil

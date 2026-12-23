@@ -70,6 +70,11 @@ func (i OpenCodeInstaller) Verify() bool {
 	return hasServer(i.SettingsPath, "mcp", i.ServerName)
 }
 
+// RegisteredCommand is the program the config file starts, "" when none.
+func (i OpenCodeInstaller) RegisteredCommand() string {
+	return registeredCommand(i.SettingsPath, "mcp", i.ServerName)
+}
+
 // PrintConfig prints the MCP block for manual pasting.
 func (i OpenCodeInstaller) PrintConfig() {
 	printPasteBlock(i.SettingsPath,

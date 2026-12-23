@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sync/atomic"
 	"time"
 )
 
@@ -17,7 +18,7 @@ const embedTimeout = 60 * time.Second
 type OllamaEmbedder struct {
 	BaseURL string
 	Model   string
-	dim     int
+	dim     atomic.Int64 // requests may run at once
 	client  *http.Client
 }
 
@@ -29,7 +30,7 @@ func NewOllama(baseURL, model string) *OllamaEmbedder {
 	}
 }
 
-func (o *OllamaEmbedder) Dim() int { return o.dim }
+func (o *OllamaEmbedder) Dim() int { return int(o.dim.Load()) }
 
 func (o *OllamaEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
 	type req struct {
@@ -54,7 +55,7 @@ func (o *OllamaEmbedder) Embed(ctx context.Context, texts []string) ([][]float32
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("ollama embed: HTTP %d", res.StatusCode)
+		return nil, httpError("ollama", res)
 	}
 
 	var r resp
@@ -67,8 +68,11 @@ func (o *OllamaEmbedder) Embed(ctx context.Context, texts []string) ([][]float32
 		return nil, fmt.Errorf("ollama embed: got %d embeddings for %d inputs",
 			len(r.Embeddings), len(texts))
 	}
-	if o.dim == 0 && len(r.Embeddings) > 0 {
-		o.dim = len(r.Embeddings[0])
+	if err := checkVectors("ollama", r.Embeddings); err != nil {
+		return nil, err
+	}
+	if len(r.Embeddings) > 0 {
+		o.dim.CompareAndSwap(0, int64(len(r.Embeddings[0])))
 	}
 	return r.Embeddings, nil
 }

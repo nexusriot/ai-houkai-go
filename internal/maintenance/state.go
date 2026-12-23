@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,8 +15,10 @@ import (
 	"time"
 
 	"github.com/nexusriot/ai-houkai-go/internal/decay"
+	"github.com/nexusriot/ai-houkai-go/internal/drain"
 	"github.com/nexusriot/ai-houkai-go/internal/memory"
 	reflectpkg "github.com/nexusriot/ai-houkai-go/internal/reflect"
+	"github.com/nexusriot/ai-houkai-go/internal/spool"
 )
 
 // Config controls a maintenance tick (used by the CLI tick/run commands and
@@ -55,6 +59,13 @@ type Config struct {
 	// reflect.BuildSummarizer("ollama:llama3.1")). Nil → the built-in
 	// extractive summarizer.
 	Summarizer reflectpkg.Summarizer
+
+	// WakeupTokenBudget is the size of the start-of-session snapshot rewritten
+	// at the end of a tick; 0 = the default.
+	WakeupTokenBudget int
+	// AutolinkApply links memories that share names whenever reflection runs.
+	// Off by default: the links are otherwise only proposed, for review.
+	AutolinkApply bool
 }
 
 // State is the persisted maintenance state, shared between the daemon,
@@ -81,13 +92,28 @@ func LoadState(path string) State {
 	return s
 }
 
-// Save writes the state file atomically-ish (best-effort).
+// Save writes the state file in one step: a half-written one would read as "no
+// job ever ran" and make every job due at once.
 func (s State) Save(path string) error {
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o644)
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	_, err = tmp.Write(data)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), path)
+	}
+	if err != nil {
+		_ = os.Remove(tmp.Name())
+	}
+	return err
 }
 
 // TickResult summarises one maintenance tick. RanDecay/RanReflect report
@@ -101,7 +127,16 @@ type TickResult struct {
 	Purged     int
 	// TrashPurged counts trashed memories dropped past TrashTTLDays.
 	TrashPurged int
-	Err         error
+
+	// The hook queue is emptied on every tick, so it has no Ran flag. Neither
+	// it nor auto-linking fails the tick.
+	SpoolProcessed int
+	SpoolRemaining int
+	SpoolErr       error
+	Autolinked     int
+	AutolinkErr    error
+
+	Err error
 }
 
 // lockState takes an exclusive cross-process flock guarding the
@@ -166,6 +201,11 @@ func tickLocked(ctx context.Context, store decay.Storable, reflStore reflectpkg.
 	if statePath != "" {
 		st = LoadState(statePath)
 	}
+	full, _ := store.(*memory.MemoryStore)
+	if full != nil {
+		// First, so a decay or reflection run sees what the hooks saved.
+		drainSpool(ctx, full, cfg, &res)
+	}
 
 	if jobDue(st.LastDecayAt, cfg.DecayEvery, nowUnix) {
 		res.RanDecay = true
@@ -200,6 +240,13 @@ func tickLocked(ctx context.Context, store decay.Storable, reflStore reflectpkg.
 			st.LastReflectAt = nowUnix
 			st.TotalReflected += res.Reflected
 		}
+		if cfg.AutolinkApply && full != nil {
+			plan, err := full.PlanAutolinks(ctx, memory.AutolinkMaxLinks, memory.AutolinkMaxPerMemory)
+			if err == nil {
+				res.Autolinked, _, err = full.ApplyAutolinks(ctx, plan, false)
+			}
+			res.AutolinkErr = err
+		}
 	}
 
 	// TTL purge. The tick's store is the decay.Storable interface, which lacks
@@ -227,9 +274,28 @@ func tickLocked(ctx context.Context, store decay.Storable, reflStore reflectpkg.
 	}
 
 	if statePath != "" {
-		_ = st.Save(statePath)
+		if err := st.Save(statePath); err != nil {
+			// Unsaved, every job runs again on every tick.
+			res.Err = errors.Join(res.Err, fmt.Errorf("save maintenance state: %w", err))
+		}
+	}
+	if full != nil {
+		if err := drain.RefreshSnapshot(ctx, full, cfg.WakeupTokenBudget); err != nil {
+			log.Printf("ai-houkai: wake-up snapshot failed: %v", err)
+		}
 	}
 	return res
+}
+
+func drainSpool(ctx context.Context, store *memory.MemoryStore, cfg Config, res *TickResult) {
+	done, err := drain.Drain(ctx, store, drain.Options{TokenBudget: cfg.WakeupTokenBudget})
+	res.SpoolProcessed, res.SpoolRemaining = done.Processed, done.Remaining
+	if len(done.Errors) > 0 {
+		err = errors.Join(err, errors.New(strings.Join(done.Errors, "; ")))
+	}
+	sc := store.Config()
+	_, perr := spool.PruneFailed(sc.Path, sc.Collection, time.Now())
+	res.SpoolErr = errors.Join(err, perr)
 }
 
 // expirable is the optional store capability the purge job needs; the concrete
@@ -254,32 +320,62 @@ func ReadPid(path string) int {
 	return pid
 }
 
-// WritePid records pid in path.
-func WritePid(path string, pid int) error {
-	return os.WriteFile(path, []byte(strconv.Itoa(pid)), 0o644)
+// A daemon holds an exclusive flock on its pid file for as long as it lives.
+// The number in the file alone proves nothing: after a crash or a reboot it can
+// belong to any process, which `stop` would then kill.
+
+// ErrRunning: another daemon serves this store and collection.
+var ErrRunning = errors.New("a maintenance daemon is already running")
+
+// HoldPid records this process in the pid file and keeps it locked until the
+// returned func is called; ErrRunning when another process has it.
+func HoldPid(path string) (release func(), err error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("%w (pid %d)", ErrRunning, ReadPid(path))
+		}
+		return nil, err
+	}
+	if err := f.Truncate(0); err == nil {
+		_, err = f.WriteAt([]byte(strconv.Itoa(os.Getpid())), 0)
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return func() {
+		// Emptied, not removed: a starting daemon may already have it open.
+		_ = f.Truncate(0)
+		_ = f.Close()
+	}, nil
 }
 
 // RemovePid deletes the pidfile (best-effort).
 func RemovePid(path string) { _ = os.Remove(path) }
 
-// IsAlive reports whether the pid in path refers to a live process.
+// IsAlive reports whether a daemon holds the pid file at path.
 func IsAlive(path string) bool {
-	pid := ReadPid(path)
-	if pid <= 0 {
-		return false
-	}
-	proc, err := os.FindProcess(pid)
+	f, err := os.Open(path)
 	if err != nil {
 		return false
 	}
-	// Signal 0 probes existence without affecting the process.
-	return proc.Signal(syscall.Signal(0)) == nil
+	defer f.Close()
+	return errors.Is(syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB), syscall.EWOULDBLOCK)
 }
 
-// StopDaemon sends SIGTERM to the pid in path. Returns true if a signal was sent.
+// StopDaemon sends SIGTERM to the daemon holding the pid file at path. Returns
+// true if a signal was sent.
 func StopDaemon(path string) bool {
 	pid := ReadPid(path)
-	if pid <= 0 {
+	if pid <= 0 || !IsAlive(path) {
 		return false
 	}
 	proc, err := os.FindProcess(pid)
@@ -289,28 +385,39 @@ func StopDaemon(path string) bool {
 	return proc.Signal(syscall.SIGTERM) == nil
 }
 
+// startTimeout bounds the wait for a new daemon to open its store.
+const startTimeout = 15 * time.Second
+
 // SpawnDetached launches `houkai maintenance run` as a detached background
-// process, redirecting its output to logPath and recording its pid in pidPath.
-// Returns the child pid.
+// process with its output in logPath, and waits until it holds pidPath. Returns
+// the child pid.
 func SpawnDetached(exe, storePath, collection, logPath, pidPath string) (int, error) {
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return 0, err
 	}
+	// The child inherits its own descriptor.
+	defer logFile.Close()
 	args := []string{"--store", storePath, "--collection", collection, "maintenance", "run"}
 	cmd := exec.Command(exe, args...)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // detach into its own session
 	if err := cmd.Start(); err != nil {
-		_ = logFile.Close()
 		return 0, err
 	}
 	pid := cmd.Process.Pid
-	if err := WritePid(pidPath, pid); err != nil {
-		return pid, err
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	deadline := time.After(startTimeout)
+	for !IsAlive(pidPath) || ReadPid(pidPath) != pid {
+		select {
+		case err := <-exited:
+			return pid, fmt.Errorf("the daemon exited at once (%v); see %s", err, logPath)
+		case <-deadline:
+			return pid, fmt.Errorf("the daemon (pid %d) has not started after %s; see %s", pid, startTimeout, logPath)
+		case <-time.After(20 * time.Millisecond):
+		}
 	}
-	// The parent no longer needs the log handle; the child inherited its fd.
-	_ = logFile.Close()
 	return pid, nil
 }

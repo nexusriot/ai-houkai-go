@@ -1,7 +1,26 @@
-bin/
-dist/
+# Build output (Makefile, scripts/)
+/bin/
+/dist/
 *.deb
+
+# `go build ./cmd/<name>` run from the repository root
+/houkai
+/ai-houkai-mcp
+/ai-houkai-serve
+/ai-houkai-hook
+
+# Go test, coverage, profiling and debugger output
+*.test
+*.out
+*.prof
+__debug_bin*
+
+# Local memory store and secrets
 .ai_houkai/
+.env
+
+# Editors and OS
 .idea/
 .vscode/
+*.swp
 .DS_Store

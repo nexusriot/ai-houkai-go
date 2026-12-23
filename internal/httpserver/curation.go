@@ -128,11 +128,15 @@ func (s *Server) findPath(r *http.Request) (int, any, error) {
 	if err != nil {
 		return 0, nil, err
 	}
+	texts, err := s.store.PathTexts(r.Context(), hops)
+	if err != nil {
+		return 0, nil, err
+	}
 	path := make([]map[string]any, 0, len(hops))
 	for _, h := range hops {
 		entry := map[string]any{"id": h.ID, "rel": h.Rel}
-		if mem, gerr := s.store.GetByID(r.Context(), h.ID); gerr == nil {
-			entry["text"] = clip(mem.Text, 120)
+		if text, ok := texts[h.ID]; ok {
+			entry["text"] = clip(text, 120)
 		}
 		path = append(path, entry)
 	}

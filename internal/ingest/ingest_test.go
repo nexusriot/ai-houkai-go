@@ -140,7 +140,7 @@ func TestRunawaySentenceIsBrokenAtWords(t *testing.T) {
 			t.Fatalf("chunk of %d chars", len(c))
 		}
 	}
-	if got := ChunkText(strings.Repeat("é", 500), 81, 0); strings.Join(got, "") != strings.Repeat("é", 500) {
+	if got := ChunkText(strings.Repeat("é", 567), 81, 0); strings.Join(got, "") != strings.Repeat("é", 567) {
 		t.Fatal("slicing a long word lost or broke runes")
 	}
 }

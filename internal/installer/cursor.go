@@ -70,6 +70,11 @@ func (i CursorInstaller) Verify() bool {
 	return hasServer(i.SettingsPath, "mcpServers", i.ServerName)
 }
 
+// RegisteredCommand is the program the config file starts, "" when none.
+func (i CursorInstaller) RegisteredCommand() string {
+	return registeredCommand(i.SettingsPath, "mcpServers", i.ServerName)
+}
+
 // PrintConfig prints the MCP block for manual pasting.
 func (i CursorInstaller) PrintConfig() {
 	printPasteBlock(i.SettingsPath,

@@ -4,6 +4,8 @@ import (
 	"context"
 	"sort"
 	"strings"
+
+	"github.com/nexusriot/ai-houkai-go/internal/sanitize"
 )
 
 // stopWords mirrors Python's _STOP_WORDS: common function words filtered out of
@@ -120,6 +122,10 @@ type AutoContextOpts struct {
 	// one most likely to pull scraped material into a context block unattended.
 	LexicalIndex LexicalIndexMode
 	MinTrust     TrustLevel
+	// SanitizeQuery cleans the task before phrases are extracted from it; Fence
+	// marks the block as recorded data (see PackOpts).
+	SanitizeQuery bool
+	Fence         bool
 }
 
 // AutoContextPack fans out recall over the task plus its extracted key phrases,
@@ -146,17 +152,30 @@ func (s *MemoryStore) AutoContextPack(ctx context.Context, task string, opts Aut
 		header = *opts.Header
 	}
 
+	if opts.SanitizeQuery {
+		task = sanitize.Query(task).Clean
+	}
 	queries, err := FanoutQueries(task, opts.MaxPhrases)
 	if err != nil {
 		return PackResult{}, err
 	}
 
+	// One embedder request for all angles.
+	vecs := make([][]float32, len(queries))
+	if n, err := s.backend.Count(ctx); err != nil {
+		return PackResult{}, err
+	} else if n > 0 {
+		if vecs, err = s.embedQueries(ctx, queries); err != nil {
+			return PackResult{}, err
+		}
+	}
+
 	best := map[string]MemoryWithScore{}
 	var order []string // first-seen order, for deterministic stable sorting
-	for _, q := range queries {
+	for i, q := range queries {
 		res, err := s.Recall(ctx, q, 10, RecallOpts{
-			Mode: opts.Mode, MinCosine: opts.MinCosine, NoTouch: opts.NoTouch,
-			LexicalIndex: opts.LexicalIndex, MinTrust: opts.MinTrust,
+			Mode: opts.Mode, MinCosine: opts.MinCosine, NoTouch: true,
+			LexicalIndex: opts.LexicalIndex, MinTrust: opts.MinTrust, queryVec: vecs[i],
 		})
 		if err != nil {
 			return PackResult{}, err
@@ -171,12 +190,27 @@ func (s *MemoryStore) AutoContextPack(ctx context.Context, task string, opts Aut
 		}
 	}
 
+	if !opts.NoTouch {
+		// One access per memory, however many angles found it.
+		touch := make([]*Memory, len(order))
+		for i, id := range order {
+			m := best[id].Memory
+			touch[i] = &m
+		}
+		if err := s.touchMany(ctx, touch); err != nil {
+			return PackResult{}, err
+		}
+	}
+
 	ranked := make([]MemoryWithScore, len(order))
 	for i, id := range order {
 		ranked[i] = best[id]
 	}
 	sort.SliceStable(ranked, func(i, j int) bool { return ranked[i].Score > ranked[j].Score })
 
-	return packRanked(ranked, opts.TokenBudget, countFn, header,
-		opts.Compress, opts.CompressThreshold, opts.CompressMinGroup), nil
+	pack := packRanked(ranked, packSpec{budget: opts.TokenBudget, countFn: countFn, header: header,
+		compress: opts.Compress, compressThreshold: opts.CompressThreshold,
+		compressMinGroup: opts.CompressMinGroup, fence: opts.Fence})
+	pack.Queries = queries
+	return pack, nil
 }

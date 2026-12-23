@@ -27,6 +27,11 @@ DEB_VERSION="${VERSION#v}"
 # Note: tilde in the replacement of ${var//pat/repl} undergoes tilde expansion,
 # so escape it to keep a literal '~'.
 DEB_VERSION="${DEB_VERSION//-/\~}"
+# dpkg refuses a version that does not start with a digit, which is what
+# `git describe --always` gives without a tag: a bare commit hash.
+if [[ ! "$DEB_VERSION" =~ ^[0-9]+\. ]]; then
+    DEB_VERSION="0~git.${DEB_VERSION}"
+fi
 
 MAINTAINER="${MAINTAINER:-Vlad Ananyev <vlananyev@gmail.com>}"
 DESCRIPTION_SHORT="Long-term memory system for AI agents"
@@ -35,6 +40,7 @@ DESCRIPTION_LONG=" AI-Houkai gives LLM agents persistent, searchable memory that
  .
  Includes:
   * ai-houkai-mcp   — MCP server (Claude Code / Claude Desktop integration)
+  * ai-houkai-hook  — session hooks for Claude Code
   * houkai          — CLI for direct memory management"
 
 HOMEPAGE="https://github.com/nexusriot/ai-houkai-go"
@@ -86,12 +92,13 @@ for deb_arch in "${DEB_ARCHS[@]}"; do
     install -d "$pkg_root/DEBIAN"
     install -d "$pkg_root/usr/bin"
     install -d "$pkg_root/usr/share/doc/ai-houkai"
-    install -d "$pkg_root/lib/systemd/system"
+    install -d "$pkg_root/usr/lib/systemd/user"
     install -d "$pkg_root/etc/ai-houkai"
 
     # ---- binaries --------------------------------------------------------- #
     install -m 0755 "$bin_dir/ai-houkai-mcp"   "$pkg_root/usr/bin/ai-houkai-mcp"
     install -m 0755 "$bin_dir/ai-houkai-serve" "$pkg_root/usr/bin/ai-houkai-serve"
+    install -m 0755 "$bin_dir/ai-houkai-hook"  "$pkg_root/usr/bin/ai-houkai-hook"
     install -m 0755 "$bin_dir/houkai"          "$pkg_root/usr/bin/houkai"
 
     # ---- default config (marked as conffile below) ----------------------- #
@@ -159,22 +166,21 @@ ai-houkai (${DEB_VERSION}) unstable; urgency=low
 EOF
     gzip -9 -n "$pkg_root/usr/share/doc/ai-houkai/changelog.Debian"
 
-    # ---- systemd unit for the MCP server (optional, user can enable) ------ #
-    cat > "$pkg_root/lib/systemd/system/ai-houkai-mcp.service" <<EOF
+    # ---- systemd user unit for the HTTP API (optional, user can enable) --- #
+    # A user unit: the store lives in the home of whoever runs it. The MCP
+    # server has none, since it speaks over stdio to the client that starts it.
+    cat > "$pkg_root/usr/lib/systemd/user/ai-houkai-serve.service" <<EOF
 [Unit]
-Description=AI-Houkai MCP memory server
-After=network.target
+Description=AI-Houkai memory HTTP API (127.0.0.1:8077)
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/ai-houkai-mcp
+ExecStart=/usr/bin/ai-houkai-serve
 Restart=on-failure
 RestartSec=5
-Environment=AI_HOUKAI_PATH=%h/.ai_houkai/.chroma
-Environment=AI_HOUKAI_COLLECTION=ai_houkai
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target
 EOF
 
     # ---- postinst --------------------------------------------------------- #
@@ -184,6 +190,7 @@ set -e
 if [ "$1" = "configure" ]; then
     echo "ai-houkai: system config at /etc/ai-houkai/config.toml"
     echo "  Per-user override: ~/.config/ai_houkai/config.toml"
+    echo "  HTTP API as a user service: systemctl --user enable --now ai-houkai-serve"
 
     if command -v ollama >/dev/null 2>&1; then
         echo "ai-houkai: pulling required Ollama model (all-minilm) ..."

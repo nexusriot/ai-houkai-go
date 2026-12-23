@@ -14,10 +14,14 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/nexusriot/ai-houkai-go/internal/embed"
+	"github.com/nexusriot/ai-houkai-go/internal/entities"
+	"github.com/nexusriot/ai-houkai-go/internal/inflight"
+	"github.com/nexusriot/ai-houkai-go/internal/sanitize"
 	"github.com/nexusriot/ai-houkai-go/internal/vector"
 )
 
@@ -61,6 +65,17 @@ type StoreConfig struct {
 	JournalPath     string // default: <Path>/../journal.log
 	JournalRotateMB int    // default: 64
 	JournalKeepDays int    // default: 90
+
+	// AutoEntities extracts names from every stored text. EntityFn replaces
+	// the built-in extractor.
+	AutoEntities bool
+	EntityFn     func(text string) []string
+
+	// ReadOnly opens the store so that nothing can change it.
+	ReadOnly bool
+	// AllowEmbedderMismatch continues, with a warning, when the collection was
+	// written by another embedding model.
+	AllowEmbedderMismatch bool
 }
 
 func DefaultStoreConfig(path, collection string) StoreConfig {
@@ -80,8 +95,27 @@ func DefaultStoreConfig(path, collection string) StoreConfig {
 
 // MemoryStore is the main interface to stored memories.
 type MemoryStore struct {
+	rawBackend vector.Backend // the unguarded backend, for optional interfaces
+	marker     string         // this process's in-flight marker for the collection
+
+	readOnly      atomic.Bool
+	pinnedChanged atomic.Bool
+	retracted     atomic.Bool
+	lastExit      string
+
+	identityMu      sync.Mutex
+	identity        *embedderRecord
+	identityChecked bool
+	allowMismatch   bool
+	probedDim       atomic.Int64
+
+	registryMu    sync.Mutex
+	registryStamp int64
+	registry      *entities.Registry
+
 	backend  vector.Backend
 	embedder embed.Embedder
+	queries  queryCache
 	cfg      StoreConfig
 	journal  *Journal
 	actor    string
@@ -115,6 +149,20 @@ func NewMemoryStore(backend vector.Backend, embedder embed.Embedder, cfg StoreCo
 			"link": 0, "unlink": 0, "restore": 0, "purge_expired": 0,
 			"export": 0, "import": 0,
 		},
+	}
+	s.rawBackend, s.backend = backend, &guardedBackend{Backend: backend, s: s}
+	s.marker = inflight.Marker(cfg.Path, cfg.Collection)
+	s.allowMismatch = cfg.AllowEmbedderMismatch || os.Getenv("AI_HOUKAI_ALLOW_EMBEDDER_MISMATCH") == "1"
+	s.lastExit = "clean"
+	if cfg.ReadOnly {
+		s.EnterReadOnly()
+	} else if left := inflight.Abandoned(cfg.Path, cfg.Collection); len(left) > 0 {
+		// The backend quarantines damaged documents as it opens, so there is
+		// nothing to repair here: clear the markers and report.
+		s.lastExit = "unclean"
+		for _, m := range left {
+			_ = os.Remove(m)
+		}
 	}
 	if cfg.JournalEnabled {
 		jp := cfg.JournalPath
@@ -156,6 +204,14 @@ func nowFloat() float64 {
 }
 
 func (s *MemoryStore) journalEntry(op, id string, before, after, meta map[string]any) {
+	if asBool(before["pinned"]) || asBool(after["pinned"]) {
+		s.pinnedChanged.Store(true)
+	}
+	if op == "nuke" || op == "supersede" || (before != nil && (after == nil ||
+		before["text"] != after["text"] || before["trust"] != after["trust"] ||
+		before["valid_until"] != after["valid_until"] || before["expires_at"] != after["expires_at"])) {
+		s.retracted.Store(true)
+	}
 	if s.journal == nil {
 		return
 	}
@@ -176,6 +232,9 @@ func (s *MemoryStore) journalEntry(op, id string, before, after, meta map[string
 // auto-scoring.
 func (s *MemoryStore) buildMemory(text string, opts RememberOpts) (Memory, error) {
 	text = strings.TrimSpace(text)
+	if text == "" {
+		return Memory{}, validationErrorf("text must be a non-empty string")
+	}
 	if opts.Type == "" {
 		opts.Type = Semantic
 	}
@@ -201,13 +260,13 @@ func (s *MemoryStore) buildMemory(text string, opts RememberOpts) (Memory, error
 		return Memory{}, validationErrorf("pass at most one of ExpiresAt, TTLSeconds")
 	}
 	if opts.TTLSeconds != nil {
-		if *opts.TTLSeconds <= 0 {
-			return Memory{}, validationErrorf("ttl_seconds must be > 0")
+		if !(*opts.TTLSeconds > 0) || math.IsInf(*opts.TTLSeconds, 0) {
+			return Memory{}, validationErrorf("ttl_seconds must be a finite number > 0")
 		}
 		expiresAt = nowFloat() + *opts.TTLSeconds
 	} else if opts.ExpiresAt != nil {
-		if *opts.ExpiresAt < 0 {
-			return Memory{}, validationErrorf("expires_at must be >= 0")
+		if !isInstant(*opts.ExpiresAt) {
+			return Memory{}, validationErrorf("expires_at must be a finite number >= 0")
 		}
 		expiresAt = *opts.ExpiresAt
 	}
@@ -235,6 +294,7 @@ func (s *MemoryStore) buildMemory(text string, opts RememberOpts) (Memory, error
 	// timestamps make same-second remembers tie, so ListRecent order flaps.
 	now := nowFloat()
 	m := Memory{
+		ChunkIndex:   NoChunk,
 		ID:           uuid.NewString(),
 		Text:         text,
 		Type:         opts.Type,
@@ -259,6 +319,13 @@ func (s *MemoryStore) buildMemory(text string, opts RememberOpts) (Memory, error
 	// ordinary Remember followed by an Idempotent re-assertion of the same fact
 	// created a duplicate, because the first row carried no hash to match
 	// against. Mirrors the Python store.
+	if opts.Entities != nil {
+		if m.Entities, err = checkEntities(opts.Entities); err != nil {
+			return Memory{}, err
+		}
+	} else if m.Entities, err = s.storedEntities(text); err != nil {
+		return Memory{}, err
+	}
 	m.ContentHash = ContentHash(text)
 	if m.Tags == nil {
 		m.Tags = []string{}
@@ -286,32 +353,50 @@ func ContentHash(text string) string {
 // Superseded and expired rows are skipped — re-asserting a fact that was
 // explicitly replaced should create a new memory, not resurrect the old.
 func (s *MemoryStore) findByContentHash(ctx context.Context, digest string) (Memory, bool, error) {
-	if digest == "" {
-		return Memory{}, false, nil
+	found, err := s.findByContentHashes(ctx, []string{digest})
+	m, ok := found[digest]
+	return m, ok, err
+}
+
+// findByContentHashes is findByContentHash for several digests.
+func (s *MemoryStore) findByContentHashes(ctx context.Context, digests []string) (map[string]Memory, error) {
+	// Uncapped: every row returned has passed the exact-hash filter (still
+	// tiny), and a fixed cap could hide the one live row behind enough
+	// superseded/expired ones sharing the digest. Errors propagate: treating a
+	// transient backend failure as "no match" silently inserted a duplicate.
+	var items []vector.Item
+	var err error
+	switch len(digests) {
+	case 0:
+		return nil, nil
+	case 1:
+		items, err = s.backend.SearchMetadata(ctx, map[string]string{"content_hash": digests[0]}, 0)
+	default:
+		// Each search passes over every row; one listing does for all.
+		items, err = s.backend.All(ctx)
 	}
-	// An indexed metadata lookup, not backend.All: this runs on every
-	// idempotent write, and a full-collection scan made the dedup check the
-	// most expensive part of storing a memory. Limit 0 = every row matching
-	// the exact-hash filter (still tiny) — a fixed cap could hide the one
-	// live row behind enough superseded/expired ones sharing the digest.
-	// Errors propagate — treating a transient backend failure as "no match"
-	// silently inserted a duplicate instead of surfacing the problem.
-	items, err := s.backend.SearchMetadata(ctx, map[string]string{"content_hash": digest}, 0)
 	if err != nil {
-		return Memory{}, false, err
+		return nil, err
+	}
+	wanted := make(map[string]bool, len(digests))
+	for _, d := range digests {
+		wanted[d] = true
 	}
 	now := nowFloat()
+	out := map[string]Memory{}
 	for _, it := range items {
+		digest := it.Metadata["content_hash"]
+		if _, done := out[digest]; done || !wanted[digest] {
+			continue
+		}
 		m := MetadataToMemory(it.ID, it.Content, it.Metadata)
-		if m.SupersededBy != "" {
-			continue
+		// A row whose validity has ended or not begun must not match: it would
+		// swallow a re-assertion that recall cannot see.
+		if m.SupersededBy == "" && (m.ExpiresAt == 0 || m.ExpiresAt > now) && isValidAt(m, now) {
+			out[digest] = m
 		}
-		if m.ExpiresAt > 0 && m.ExpiresAt <= now {
-			continue
-		}
-		return m, true, nil
 	}
-	return Memory{}, false, nil
+	return out, nil
 }
 
 func (s *MemoryStore) Remember(ctx context.Context, text string, opts RememberOpts) (Memory, bool, []Conflict, error) {
@@ -342,7 +427,7 @@ func (s *MemoryStore) Remember(ctx context.Context, text string, opts RememberOp
 	}
 
 	// Embed once — the same vector serves the insert and the conflict scan.
-	vecs, err := s.embedder.Embed(ctx, []string{m.Text})
+	vecs, err := s.embed(ctx, []string{m.Text})
 	if err != nil {
 		return Memory{}, false, nil, err
 	}
@@ -448,6 +533,9 @@ type RememberOpts struct {
 	// Recall with AsOf to get the answer that held at a chosen moment.
 	ValidFrom  *float64
 	ValidUntil *float64
+	// Entities lists the names the memory is about; nil leaves it to the
+	// store's extractor, if it has one.
+	Entities []string
 }
 
 // RememberItem is one entry for RememberMany: a text plus the same optional
@@ -511,18 +599,21 @@ func (s *MemoryStore) RememberMany(ctx context.Context, items []RememberItem, ba
 		result = make([]Memory, 0, len(built))
 		mems = make([]Memory, 0, len(built))
 		firstSeen := make(map[string]Memory, len(built))
-		var touch []*Memory
+		digests := make([]string, len(built))
 		for i := range built {
-			digest := ContentHash(strings.TrimSpace(built[i].Text))
+			digests[i] = ContentHash(strings.TrimSpace(built[i].Text))
+		}
+		stored, err := s.findByContentHashes(ctx, digests)
+		if err != nil {
+			return nil, err
+		}
+		var touch []*Memory
+		for i, digest := range digests {
 			if prev, ok := firstSeen[digest]; ok {
 				result = append(result, prev)
 				continue
 			}
-			existing, ok, err := s.findByContentHash(ctx, digest)
-			if err != nil {
-				return nil, err
-			}
-			if ok {
+			if existing, ok := stored[digest]; ok {
 				firstSeen[digest] = existing
 				result = append(result, existing)
 				touch = append(touch, &existing)
@@ -554,7 +645,7 @@ func (s *MemoryStore) RememberMany(ctx context.Context, items []RememberItem, ba
 		for j, m := range chunk {
 			texts[j] = m.Text
 		}
-		vecs, err := s.embedder.Embed(ctx, texts)
+		vecs, err := s.embed(ctx, texts)
 		if err != nil {
 			return nil, err
 		}
@@ -619,6 +710,11 @@ func (s *MemoryStore) RememberMany(ctx context.Context, items []RememberItem, ba
 
 // Recall returns up to k memories matching query.
 func (s *MemoryStore) Recall(ctx context.Context, query string, k int, opts RecallOpts) ([]MemoryWithScore, error) {
+	var cleaned *sanitize.Result
+	if opts.SanitizeQuery {
+		c := sanitize.Query(query)
+		cleaned, query = &c, c.Clean
+	}
 	if opts.Mode == "" {
 		opts.Mode = ModeSemantic
 	}
@@ -663,6 +759,27 @@ func (s *MemoryStore) Recall(ctx context.Context, query string, k int, opts Reca
 		}
 	}
 
+	if opts.Context < 0 || opts.Context > ContextLimit {
+		return nil, validationErrorf("context must be an integer between 0 and %d", ContextLimit)
+	}
+	if opts.Expand != nil && opts.Expand.ScoreBy != "" {
+		if err := validateChoice(opts.Expand.ScoreBy, ScoreBys, "expand.score_by"); err != nil {
+			return nil, err
+		}
+	}
+	excluded := func(m Memory) bool {
+		for _, t := range opts.ExcludeTags {
+			if contains(m.Tags, t) {
+				return true
+			}
+		}
+		return false
+	}
+	about := ""
+	if opts.Entity != "" {
+		about = entities.Key(s.EntityRegistry().Canonical(opts.Entity))
+	}
+
 	t0 := time.Now()
 	s.recordCall("recall")
 	defer func() { s.recordRecallLatency(time.Since(t0)) }()
@@ -692,18 +809,15 @@ func (s *MemoryStore) Recall(ctx context.Context, query string, k int, opts Reca
 	// filter — not just tag — forces an over-fetch to avoid under-returning.
 	// Expiry filtering and reranking both reorder/drop rows, so they force it too.
 	//
-	// EVERY optional post-query filter has to be listed here. One that is
-	// missing does not fail loudly: it silently returns fewer than k results,
-	// because the rows that would have replaced the dropped ones were never
-	// fetched. The validity filter cannot be listed — it is always on — so the
-	// fast path re-queries with overfetch on a shortfall below, which also
-	// catches any future filter this list misses.
+	// A filter missing here only costs a second query: a shortfall is made up
+	// below whatever caused it.
 	noPostFilter := opts.Mode == ModeSemantic && opts.IncludeSuperseded &&
 		opts.IncludeExpired && reranker == nil &&
 		opts.Tag == "" && opts.Type == "" && opts.MinImportance <= 0 &&
 		opts.Source == "" && opts.Since == 0 && opts.Until == 0 &&
 		!needEmb && opts.MinCosine == nil && opts.MinTrust == "" &&
-		opts.LexicalIndex != LexicalCorpus && opts.AsOf == 0
+		opts.LexicalIndex != LexicalCorpus && opts.AsOf == 0 &&
+		opts.Entity == "" && len(opts.ExcludeTags) == 0
 
 	nFetch := k
 	if !noPostFilter {
@@ -716,9 +830,13 @@ func (s *MemoryStore) Recall(ctx context.Context, query string, k int, opts Reca
 		nFetch = k
 	}
 
-	vecs, err := s.embedder.Embed(ctx, []string{query})
-	if err != nil {
-		return nil, err
+	queryVec := opts.queryVec
+	if queryVec == nil {
+		vecs, err := s.embedQueries(ctx, []string{query})
+		if err != nil {
+			return nil, err
+		}
+		queryVec = vecs[0]
 	}
 
 	now := nowFloat()
@@ -734,6 +852,13 @@ func (s *MemoryStore) Recall(ctx context.Context, query string, k int, opts Reca
 	// filter decide. Without this, AsOf would answer with today's beliefs
 	// wearing a past timestamp.
 	poolSuperseded := opts.IncludeSuperseded || opts.AsOf > 0
+	// Lifecycle and provenance: may this memory be shown at all.
+	admissible := func(m Memory) bool {
+		return (poolSuperseded || m.SupersededBy == "") &&
+			(opts.MinTrust == "" || TrustRank(m.Trust) <= TrustRank(opts.MinTrust)) &&
+			isValidAt(m, validityTS) &&
+			(opts.IncludeExpired || m.ExpiresAt == 0 || m.ExpiresAt > now)
+	}
 	eligible := func(m Memory) bool {
 		return (opts.Type == "" || m.Type == opts.Type) &&
 			(opts.Tag == "" || contains(m.Tags, opts.Tag)) &&
@@ -741,10 +866,8 @@ func (s *MemoryStore) Recall(ctx context.Context, query string, k int, opts Reca
 			(opts.Source == "" || m.Source == opts.Source) &&
 			(opts.Since == 0 || m.CreatedAt >= opts.Since) &&
 			(opts.Until == 0 || m.CreatedAt <= opts.Until) &&
-			(poolSuperseded || m.SupersededBy == "") &&
-			(opts.MinTrust == "" || TrustRank(m.Trust) <= TrustRank(opts.MinTrust)) &&
-			isValidAt(m, validityTS) &&
-			(opts.IncludeExpired || m.ExpiresAt == 0 || m.ExpiresAt > now)
+			(about == "" || mentions(m, about)) &&
+			admissible(m)
 	}
 
 	w := opts.Weights
@@ -762,25 +885,11 @@ func (s *MemoryStore) Recall(ctx context.Context, query string, k int, opts Reca
 
 	var expl map[string]map[string]any
 	var scored []scoredCand
-	for {
-		hits, qerr := s.backend.Query(ctx, vecs[0], nFetch)
-		if qerr != nil {
-			return nil, qerr
-		}
-
-		// Full-corpus lexical recall — see unionLexical.
-		if opts.LexicalIndex == LexicalCorpus && opts.Mode == ModeHybrid {
-			hits = s.unionLexical(ctx, hits, query, vecs[0], nFetch)
-		}
-
-		// The "where-clause" filters (type/importance/source/since/until) form
-		// the scoring pool; tag/superseded/min_cosine are applied inside the
-		// scorers so the BM25 pool matches Python's server-side-filtered
-		// document set. Trust, validity and expiry deliberately do NOT trim
-		// the pool: Python filters them after scoring, and dropping rows here
-		// would shift BM25 statistics and RRF ranks away from the reference
-		// port.
+	var pool []vector.Hit
+	// scorePool ranks raw hits and drops what the filters exclude.
+	scorePool := func(hits []vector.Hit) ([]scoredCand, error) {
 		var pool []cand
+		var scored []scoredCand
 		for _, h := range hits {
 			m := MetadataToMemory(h.ID, h.Content, h.Metadata)
 			if opts.Type != "" && m.Type != opts.Type {
@@ -801,11 +910,6 @@ func (s *MemoryStore) Recall(ctx context.Context, query string, k int, opts Reca
 			pool = append(pool, cand{mem: m, cosine: h.Similarity, emb: h.Embedding})
 		}
 
-		expl = nil
-		if opts.Explain {
-			expl = map[string]map[string]any{}
-		}
-
 		if opts.Mode == ModeHybrid {
 			docs := make([]string, len(pool))
 			for i, c := range pool {
@@ -813,9 +917,9 @@ func (s *MemoryStore) Recall(ctx context.Context, query string, k int, opts Reca
 			}
 			bm25 := bm25Score(query, docs)
 			if opts.Fusion == FusionRRF {
-				scored = s.scoreRRF(pool, bm25, w, opts.Tag, poolSuperseded, opts.MinCosine, expl, now, 60)
+				scored = s.scoreRRF(query, pool, bm25, w, opts.Tag, poolSuperseded, opts.MinCosine, expl, now, 60)
 			} else {
-				scored = s.scoreWeighted(pool, bm25, w, opts.Tag, poolSuperseded, opts.MinCosine, expl, now)
+				scored = s.scoreWeighted(query, pool, bm25, w, opts.Tag, poolSuperseded, opts.MinCosine, expl, now)
 			}
 		} else {
 			scored = scoreSemantic(pool, w, opts.Tag, poolSuperseded, opts.MinCosine, expl)
@@ -824,32 +928,76 @@ func (s *MemoryStore) Recall(ctx context.Context, query string, k int, opts Reca
 		// All paths into the result set obey the same eligibility filters.
 		kept := scored[:0]
 		for _, sc := range scored {
-			if !eligible(sc.mem) {
-				continue
+			if eligible(sc.mem) {
+				kept = append(kept, sc)
 			}
-			kept = append(kept, sc)
 		}
-		scored = kept
+		return kept, nil
+	}
+	shown := func(scored []scoredCand) int {
+		n := 0
+		for _, sc := range scored {
+			if !excluded(sc.mem) {
+				n++
+			}
+		}
+		return n
+	}
+	hits, err := s.backend.Query(ctx, queryVec, nFetch)
+	if err != nil {
+		return nil, err
+	}
+	// The hits come nearest first, so past one below the cosine floor there
+	// is nothing left to find.
+	exhausted := nFetch >= count || (opts.MinCosine != nil && len(hits) > 0 &&
+		hits[len(hits)-1].Similarity < *opts.MinCosine)
 
-		// Fast-path shortfall: the always-on validity filter can drop rows
-		// the fetch-exactly-k guard cannot anticipate. When it does — and
-		// unfetched rows remain — fall back to one overfetched pass rather
-		// than silently returning fewer than k.
-		if noPostFilter && len(scored) < k && nFetch < count {
-			noPostFilter = false
-			nFetch = k * overfetch
-			if nFetch > count {
-				nFetch = count
-			}
-			if nFetch < k {
-				nFetch = k
-			}
-			continue
-		}
-		break
+	// Full-corpus lexical recall — see unionLexical.
+	if opts.LexicalIndex == LexicalCorpus && opts.Mode == ModeHybrid {
+		hits = s.unionLexical(ctx, hits, query, queryVec, nFetch)
 	}
 
+	// The "where-clause" filters (type/importance/source/since/until) form
+	// the scoring pool; tag/superseded/min_cosine are applied inside the
+	// scorers so the BM25 pool matches Python's server-side-filtered
+	// document set. Trust, validity and expiry deliberately do NOT trim
+	// the pool: Python filters them after scoring, and dropping rows here
+	// would shift BM25 statistics and RRF ranks away from the reference
+	// port.
+	if opts.Explain {
+		expl = map[string]map[string]any{}
+	}
+	if scored, err = scorePool(hits); err != nil {
+		return nil, err
+	}
+	if !exhausted && shown(scored) < k {
+		// The filters dropped so much that rows further away are needed:
+		// extend the pool with those that pass, however far they are.
+		// Otherwise a rare tag, or many superseded rows near the query, would
+		// hide every match behind them.
+		if hits, err = s.extendPool(ctx, hits, queryVec, count, max(nFetch, k),
+			opts.MinCosine, eligible, excluded); err != nil {
+			return nil, err
+		}
+		if opts.Explain {
+			expl = map[string]map[string]any{}
+		}
+		if scored, err = scorePool(hits); err != nil {
+			return nil, err
+		}
+	}
+	pool = hits
+
 	// Second-stage rerank over the surviving pool, before the top-k cut.
+	expand := opts.Expand
+	if expand != nil && expand.Cap > 0 && expand.ScoreBy == ScoreByQuery {
+		scored, err = s.nominate(ctx, pool, queryVec, scored, k, expand, scorePool, eligible, expl)
+		if err != nil {
+			return nil, err
+		}
+		expand = nil
+	}
+
 	if reranker != nil && len(scored) > 0 {
 		scored, err = applyReranker(reranker, query, scored, expl)
 		if err != nil {
@@ -861,7 +1009,7 @@ func (s *MemoryStore) Recall(ctx context.Context, query string, k int, opts Reca
 	// candidate pool BEFORE selection so they pass the same dedup / MMR / top-k
 	// gates as primary hits — rather than being appended after the cut
 	// (rerank=false), where they could inject near-duplicates or overflow k.
-	if opts.Expand != nil && opts.Expand.Cap > 0 && opts.Expand.Rerank {
+	if expand != nil && expand.Cap > 0 && expand.Rerank {
 		seed := scored
 		if len(seed) > k {
 			seed = seed[:k]
@@ -877,7 +1025,7 @@ func (s *MemoryStore) Recall(ctx context.Context, query string, k int, opts Reca
 		for i, sc := range scored {
 			poolIDs[i] = sc.mem.ID
 		}
-		extra, err := s.collectExpansion(ctx, seedMWS, opts.Expand, poolSuperseded, expl, poolIDs, eligible)
+		extra, err := s.collectExpansion(ctx, seedMWS, expand, poolSuperseded, expl, poolIDs, eligible)
 		if err != nil {
 			return nil, err
 		}
@@ -939,6 +1087,20 @@ func (s *MemoryStore) Recall(ctx context.Context, query string, k int, opts Reca
 		}
 	}
 
+	seeds := scored
+	if len(seeds) > k {
+		seeds = seeds[:k]
+	}
+	if len(opts.ExcludeTags) > 0 {
+		kept := make([]scoredCand, 0, len(scored))
+		for _, sc := range scored {
+			if !excluded(sc.mem) {
+				kept = append(kept, sc)
+			}
+		}
+		scored = kept
+	}
+
 	var chosen []scoredCand
 	if needEmb {
 		chosen = mmrSelect(scored, k, opts.Diversity, opts.DedupThreshold)
@@ -970,14 +1132,72 @@ func (s *MemoryStore) Recall(ctx context.Context, query string, k int, opts Reca
 
 	// Graph expansion (rerank=false) skips relevance scoring, but still obeys
 	// scope, lifecycle and provenance filters.
-	if opts.Expand != nil && opts.Expand.Cap > 0 && !opts.Expand.Rerank {
-		out, err = s.expandResults(ctx, out, opts.Expand, poolSuperseded, expl, eligible)
-		if err != nil {
-			return nil, err
+	if expand != nil && expand.Cap > 0 && !expand.Rerank {
+		// Excluded rows still serve as starting points: a card leads to its
+		// chunks without being shown itself.
+		from, seen := out, []string(nil)
+		if len(opts.ExcludeTags) > 0 {
+			from = make([]MemoryWithScore, len(seeds))
+			for i, sc := range seeds {
+				from[i] = MemoryWithScore{Memory: sc.mem, Score: sc.score}
+			}
+			for _, m := range out {
+				seen = append(seen, m.ID)
+			}
+		}
+		extra, xerr := s.collectExpansion(ctx, from, expand, poolSuperseded, expl, seen, eligible)
+		if xerr != nil {
+			return nil, xerr
+		}
+		for _, m := range extra {
+			if !excluded(m.Memory) {
+				out = append(out, m)
+			}
 		}
 	}
 
+	if opts.Context > 0 {
+		if err := s.attachContext(ctx, out, opts.Context, admissible); err != nil {
+			return nil, err
+		}
+	}
+	if opts.Explain && cleaned != nil && len(out) > 0 {
+		if out[0].Explain == nil {
+			out[0].Explain = map[string]any{}
+		}
+		out[0].Explain["_query"] = cleaned.ToMap()
+	}
+
 	return out, nil
+}
+
+// extendPool adds to hits the nearest further rows that pass the filters, up to
+// want of them that will be shown.
+func (s *MemoryStore) extendPool(ctx context.Context, hits []vector.Hit, queryVec []float32,
+	count, want int, minCosine *float32, eligible, excluded func(Memory) bool) ([]vector.Hit, error) {
+	all, err := s.backend.Query(ctx, queryVec, count)
+	if err != nil {
+		return nil, err
+	}
+	present := make(map[string]bool, len(hits))
+	for _, h := range hits {
+		present[h.ID] = true
+	}
+	for _, h := range all {
+		if want <= 0 || (minCosine != nil && h.Similarity < *minCosine) {
+			break
+		}
+		if present[h.ID] {
+			continue
+		}
+		if m := MetadataToMemory(h.ID, h.Content, h.Metadata); eligible(m) {
+			hits = append(hits, h)
+			if !excluded(m) {
+				want--
+			}
+		}
+	}
+	return hits, nil
 }
 
 // RecallOpts holds optional Recall parameters.
@@ -1029,6 +1249,19 @@ type RecallOpts struct {
 	// what "what was true then" should return, and hiding it would make AsOf
 	// answer with today's beliefs wearing a past timestamp. 0 = not set.
 	AsOf float64
+
+	// Entity keeps only memories about this entity (case-insensitive).
+	Entity string
+	// ExcludeTags drops memories carrying any of these tags.
+	ExcludeTags []string
+	// Context attaches up to this many neighbouring source chunks on each side
+	// of every hit that is part of a tracked source (0 disables; max 10).
+	Context int
+	// SanitizeQuery cuts a prompt-sized query down to the question in it.
+	SanitizeQuery bool
+
+	// queryVec is the query's embedding when the caller already has it.
+	queryVec []float32
 }
 
 // LexicalIndexMode selects the lexical candidate source for hybrid recall.
@@ -1043,60 +1276,63 @@ const (
 // LEXICAL_INDEXES. The retired "fts" spelling is deliberately absent.
 var LexicalIndexes = []string{string(LexicalPool), string(LexicalCorpus)}
 
-// Forget deletes a memory by ID. Returns true if found and deleted.
+// Forget deletes a memory by ID or unambiguous prefix. Returns true if found and deleted.
 func (s *MemoryStore) Forget(ctx context.Context, id string) (bool, error) {
-	items, err := s.backend.Get(ctx, []string{id})
-	if err != nil || len(items) == 0 {
+	m, err := s.GetByID(ctx, id)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
 		return false, err
 	}
-	before := MetadataToMemory(items[0].ID, items[0].Content, items[0].Metadata)
-	if err := s.backend.Delete(ctx, []string{id}); err != nil {
-		return false, err
-	}
-	s.recordCall("forget")
-	s.journalEntry("forget", id, before.ToDict(), nil, nil)
-	// Rows this memory superseded would otherwise keep superseded_by pointing
-	// at an id that no longer exists — hidden from every default read with no
-	// live head to show instead. Release them.
-	if err := s.reassignSuperseded(context.WithoutCancel(ctx), id, ""); err != nil {
-		return true, err
-	}
-	return true, nil
+	n, err := s.forgetRows(ctx, []Memory{m})
+	return n == 1, err
 }
 
-// reassignSuperseded re-points every row whose superseded_by is fromID at
+// reassignSuperseded re-points every row whose superseded_by is in fromIDs at
 // toID, or clears the marker (making the row live again) when toID is "" or
 // is the row itself. Clearing is journaled as a "restore" (undoable once the
-// superseder exists again), re-pointing as an "edit".
-func (s *MemoryStore) reassignSuperseded(ctx context.Context, fromID, toID string) error {
-	items, err := s.backend.SearchMetadata(ctx, map[string]string{"superseded_by": fromID}, 0)
+// superseder exists again), re-pointing as an "edit". gone holds the deleted
+// superseders: an old fact that ended when one of them began holds again.
+func (s *MemoryStore) reassignSuperseded(ctx context.Context, fromIDs []string, toID string, gone map[string]Memory) error {
+	var items []vector.Item
+	var err error
+	if len(fromIDs) == 1 {
+		items, err = s.backend.SearchMetadata(ctx, map[string]string{"superseded_by": fromIDs[0]}, 0)
+	} else {
+		items, err = s.backend.All(ctx) // one pass for all of them
+	}
 	if err != nil {
 		return err
 	}
-	var firstErr error
+	from := make(map[string]bool, len(fromIDs))
+	for _, id := range fromIDs {
+		from[id] = true
+	}
+	var patches []vector.MetadataPatch
+	var journal []func()
 	for _, it := range items {
 		m := MetadataToMemory(it.ID, it.Content, it.Metadata)
-		if m.ID == fromID || m.SupersededBy != fromID {
+		was := m.SupersededBy
+		if m.ID == was || !from[was] {
 			continue
 		}
 		before := m.ToDict()
-		op, meta := "edit", map[string]any{"superseded_by_moved_from": fromID}
+		op, meta := "edit", map[string]any{"superseded_by_moved_from": was}
 		if toID == "" || toID == m.ID {
 			m.SupersededBy, m.SupersededAt = "", 0
-			op, meta = "restore", map[string]any{"superseder_id": fromID,
+			if endedBy(m, gone[was]) {
+				m.ValidUntil = 0
+			}
+			op, meta = "restore", map[string]any{"superseder_id": was,
 				"reason": "superseder_removed"}
 		} else {
 			m.SupersededBy = toID
 		}
-		if err := s.backend.UpdateMetadata(ctx, m.ID, MemoryToMetadata(m)); err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		s.journalEntry(op, m.ID, before, m.ToDict(), meta)
+		patches = append(patches, vector.MetadataPatch{ID: m.ID, Meta: MemoryToMetadata(m)})
+		journal = append(journal, func() { s.journalEntry(op, m.ID, before, m.ToDict(), meta) })
 	}
-	return firstErr
+	return s.patchEach(ctx, patches, func(i int) { journal[i]() })
 }
 
 // EditOpts selects the fields Edit changes. Nil pointers leave a field
@@ -1121,6 +1357,9 @@ type EditOpts struct {
 	// via Recall with AsOf inside the old interval. Pass 0 to reopen an end.
 	ValidFrom  *float64
 	ValidUntil *float64
+	// Entities replaces the recorded names; nil leaves them (a text change
+	// re-extracts them when the store has an extractor).
+	Entities []string
 }
 
 // Edit updates fields of an existing memory in place, keeping its id.
@@ -1138,7 +1377,7 @@ func (s *MemoryStore) Edit(ctx context.Context, memoryID string, opts EditOpts) 
 	if err != nil {
 		return Memory{}, fmt.Errorf("memory_id %q: %w", memoryID, err)
 	}
-	before := mem.ToDict()
+	was := mem
 
 	if opts.Type != nil {
 		if err := validateChoice(string(*opts.Type), MemoryTypes, "type"); err != nil {
@@ -1156,7 +1395,7 @@ func (s *MemoryStore) Edit(ctx context.Context, memoryID string, opts EditOpts) 
 		mem.Importance = clamp01(*opts.Importance)
 	}
 	if opts.ExpiresAt != nil {
-		if *opts.ExpiresAt < 0 {
+		if !isInstant(*opts.ExpiresAt) {
 			return Memory{}, validationErrorf("expires_at must be >= 0")
 		}
 		mem.ExpiresAt = *opts.ExpiresAt
@@ -1195,33 +1434,41 @@ func (s *MemoryStore) Edit(ctx context.Context, memoryID string, opts EditOpts) 
 	if opts.Source != nil {
 		mem.Source = *opts.Source
 	}
-	textChanged := false
 	if opts.Text != nil {
 		newText := strings.TrimSpace(*opts.Text)
 		if newText == "" {
 			return Memory{}, validationErrorf("text must be non-empty")
 		}
-		textChanged = newText != mem.Text
 		// Keep the dedup hash in step, or an edited memory would still answer
 		// to its original text on the next idempotent write. Unconditional, as
 		// in the Python port: a row written before the field existed reads back
 		// with an empty hash, and skipping it here would leave that row unable
 		// to dedup for the rest of its life.
-		if textChanged {
+		if newText != mem.Text {
 			mem.ContentHash = ContentHash(newText)
+			if s.extracts() {
+				if mem.Entities, err = s.storedEntities(newText); err != nil {
+					return Memory{}, err
+				}
+			}
 		}
 		mem.Text = newText
 	}
+	if opts.Entities != nil {
+		if mem.Entities, err = checkEntities(opts.Entities); err != nil {
+			return Memory{}, err
+		}
+	}
 
-	after := mem.ToDict()
-	if reflect.DeepEqual(after, before) {
+	if reflect.DeepEqual(mem.ToDict(), was.ToDict()) {
 		return mem, nil // nothing to do — keep the journal quiet
 	}
-	if err := s.UpdateMemory(ctx, mem, textChanged); err != nil {
+	before, mem, err := s.applyEdit(ctx, was, mem)
+	if err != nil {
 		return Memory{}, err
 	}
 	s.recordCall("edit")
-	s.journalEntry("edit", mem.ID, before, after, nil)
+	s.journalEntry("edit", mem.ID, before.ToDict(), mem.ToDict(), nil)
 	return mem, nil
 }
 
@@ -1298,24 +1545,6 @@ func (s *MemoryStore) ListRecentPage(ctx context.Context, o ListRecentOpts) ([]M
 	return mems, nil
 }
 
-// incomingCandidates returns memories with an edge pointing at id.
-//
-// The backend stores links as an opaque metadata string, so "who points at me?"
-// is not expressible as a metadata filter — the only way to answer it is to read
-// every memory. Neighbors asks once per frontier node per hop, so a depth-2 walk
-// over ten neighbours is eleven full loads. The fix is to denormalise the edge
-// (record a→b on both sides) so this becomes a direct Get; until then, callers
-// on large stores should prefer direction="out".
-func (s *MemoryStore) incomingCandidates(ctx context.Context, id, rel string) []Memory {
-	mems, err := s.ListRecentPage(ctx, ListRecentOpts{
-		IncludeSuperseded: true, IncludeExpired: true,
-	})
-	if err != nil {
-		return nil
-	}
-	return mems
-}
-
 // Count returns total stored memories.
 func (s *MemoryStore) Count(ctx context.Context) (int, error) {
 	return s.backend.Count(ctx)
@@ -1337,6 +1566,7 @@ func (s *MemoryStore) ProbeEmbedding(ctx context.Context) map[string]any {
 	if len(vecs) == 0 || len(vecs[0]) == 0 {
 		return map[string]any{"ok": false, "error": "embedder returned no vector"}
 	}
+	s.probedDim.Store(int64(len(vecs[0])))
 	latencyMs := math.Round(float64(time.Since(t0).Microseconds())/10) / 100
 	return map[string]any{"ok": true, "dim": len(vecs[0]), "latency_ms": latencyMs}
 }
@@ -1370,6 +1600,7 @@ func (s *MemoryStore) Readiness(ctx context.Context, cacheTTL time.Duration) map
 		checks["store"] = map[string]any{"ok": true, "count": n}
 	}
 	checks["embedder"] = s.ProbeEmbedding(ctx)
+	checks["embedder_identity"] = s.EmbedderStatus(ctx)
 
 	ready := true
 	for _, c := range checks {
@@ -1483,18 +1714,17 @@ func (s *MemoryStore) PurgeExpired(ctx context.Context, now float64, dryRun bool
 		return nil, err
 	}
 	var expired []Memory
+	var ids []string
 	for _, m := range mems {
 		if m.ExpiresAt > 0 && m.ExpiresAt <= now {
-			expired = append(expired, m)
+			expired, ids = append(expired, m), append(ids, m.ID)
 		}
 	}
 	if !dryRun && len(expired) > 0 {
 		restore := s.AsActor("purge")
 		defer restore()
-		for _, m := range expired {
-			if _, err := s.Forget(ctx, m.ID); err != nil {
-				return expired, err
-			}
+		if _, err := s.ForgetMany(ctx, ids); err != nil {
+			return expired, err
 		}
 	}
 	return expired, nil
@@ -1522,6 +1752,53 @@ func EntryTouches(e JournalEntry, memoryID string) bool {
 	return entryTouches(e, memoryID)
 }
 
+// journaledID is the full id a prefix stands for: that of a live memory, or
+// else of one that only the journal still knows. An unknown or ambiguous
+// prefix is returned as it is and matches nothing.
+func (s *MemoryStore) journaledID(ctx context.Context, id string, entries []JournalEntry) string {
+	if id == "" || len(id) >= 36 {
+		return id
+	}
+	if full := s.fullID(ctx, id); full != id {
+		return full
+	}
+	found := ""
+	for _, e := range entries {
+		switch {
+		case e.ID == id:
+			return id
+		case !strings.HasPrefix(e.ID, id) || e.ID == found:
+		case found != "":
+			return id
+		default:
+			found = e.ID
+		}
+	}
+	if found == "" {
+		return id
+	}
+	return found
+}
+
+// LatestEntry returns the newest journal entry touching memoryID (an id or a
+// prefix), or the newest of all when it is empty; nil when there is none.
+func (s *MemoryStore) LatestEntry(ctx context.Context, memoryID string) (*JournalEntry, error) {
+	if s.journal == nil {
+		return nil, nil
+	}
+	entries, err := s.journal.Read(ReadOpts{})
+	if err != nil {
+		return nil, err
+	}
+	memoryID = s.journaledID(ctx, memoryID, entries)
+	for i := len(entries) - 1; i >= 0; i-- {
+		if memoryID == "" || entryTouches(entries[i], memoryID) {
+			return &entries[i], nil
+		}
+	}
+	return nil, nil
+}
+
 // History returns every journaled event touching memoryID, oldest first.
 // Covers the memory as an op's subject and as a link/supersede counterpart.
 // Store-wide "nuke" events are omitted (use JournalTail for those). Bounded by
@@ -1534,6 +1811,7 @@ func (s *MemoryStore) History(ctx context.Context, memoryID string, includeArchi
 	if err != nil {
 		return nil, err
 	}
+	memoryID = s.journaledID(ctx, memoryID, all)
 	out := []JournalEntry{}
 	for _, e := range all {
 		if entryTouches(e, memoryID) {
@@ -1625,7 +1903,11 @@ func (s *MemoryStore) StateAt(ctx context.Context, timestamp float64) ([]Memory,
 	}
 	out := make([]Memory, 0, len(state))
 	for _, d := range state {
-		out = append(out, MemoryFromDict(d))
+		m := MemoryFromDict(d)
+		// A chunk's position is not journaled when it shifts, so a replayed
+		// one could be wrong: report none.
+		m.ChunkIndex = NoChunk
+		out = append(out, m)
 	}
 	return out, nil
 }
@@ -1637,19 +1919,33 @@ func (s *MemoryStore) GetAt(ctx context.Context, memoryID string, timestamp floa
 	if err != nil {
 		return nil, err
 	}
+	var found *Memory
 	for i := range mems {
 		if mems[i].ID == memoryID {
 			return &mems[i], nil
 		}
+		if memoryID != "" && strings.HasPrefix(mems[i].ID, memoryID) {
+			if found != nil {
+				return nil, validationErrorf("ambiguous prefix %q", memoryID)
+			}
+			found = &mems[i]
+		}
 	}
-	return nil, nil
+	return found, nil
 }
 
 // Nuke deletes every memory in the current collection (keeping the collection
 // itself) and returns the count deleted, journalling a single "nuke" entry.
 func (s *MemoryStore) Nuke(ctx context.Context) (int, error) {
+	if err := s.refuseIfReadOnly(); err != nil {
+		return 0, err
+	}
 	items, err := s.backend.All(ctx)
 	if err != nil {
+		return 0, err
+	}
+	// The ledger would otherwise report every source as already filed.
+	if err := DeleteLedger(s.cfg.Path, s.cfg.Collection); err != nil {
 		return 0, err
 	}
 	if len(items) == 0 {
@@ -1668,24 +1964,82 @@ func (s *MemoryStore) Nuke(ctx context.Context) (int, error) {
 
 // GetByID returns a single memory or ErrNotFound.
 func (s *MemoryStore) GetByID(ctx context.Context, id string) (Memory, error) {
+	it, err := s.itemByID(ctx, id)
+	if err != nil {
+		return Memory{}, err
+	}
+	return MetadataToMemory(it.ID, it.Content, it.Metadata), nil
+}
+
+// fullID is the id a prefix stands for, or id itself when there is none.
+func (s *MemoryStore) fullID(ctx context.Context, id string) string {
+	if len(id) < 36 {
+		if m, err := s.GetByID(ctx, id); err == nil {
+			return m.ID
+		}
+	}
+	return id
+}
+
+// itemByID is GetByID with the stored vector.
+func (s *MemoryStore) itemByID(ctx context.Context, id string) (vector.Item, error) {
+	if id == "" { // a prefix of everything
+		return vector.Item{}, ErrNotFound
+	}
 	// Resolve 8-char prefix.
 	if len(id) < 36 {
 		return s.resolvePrefix(ctx, id)
 	}
 	items, err := s.backend.Get(ctx, []string{id})
 	if err != nil {
-		return Memory{}, err
+		return vector.Item{}, err
 	}
 	if len(items) == 0 {
-		return Memory{}, ErrNotFound
+		return vector.Item{}, ErrNotFound
 	}
-	return MetadataToMemory(items[0].ID, items[0].Content, items[0].Metadata), nil
+	return items[0], nil
+}
+
+// applyEdit writes what differs between was and now to the row, and returns the
+// row before and after. Embedding a new text can take seconds, in which another
+// process may change or delete the row: it is read again afterwards, and only
+// the edited fields are replaced.
+func (s *MemoryStore) applyEdit(ctx context.Context, was, now Memory) (before, after Memory, err error) {
+	var vecs [][]float32
+	if now.Text != was.Text {
+		if vecs, err = s.embed(ctx, []string{now.Text}); err != nil {
+			return was, now, err
+		}
+	}
+	it, err := s.itemByID(ctx, was.ID)
+	if err != nil {
+		return was, now, fmt.Errorf("memory_id %q: %w", was.ID, err)
+	}
+	before = MetadataToMemory(it.ID, it.Content, it.Metadata)
+	old, patch := MemoryToMetadata(was), map[string]string{}
+	for k, v := range MemoryToMetadata(now) {
+		if v != old[k] {
+			patch[k] = v
+		}
+	}
+	meta := make(map[string]string, len(it.Metadata))
+	for k, v := range it.Metadata {
+		meta[k] = v
+	}
+	for k, v := range patch {
+		meta[k] = v
+	}
+	if vecs == nil {
+		return before, MetadataToMemory(it.ID, it.Content, meta), s.backend.UpdateMetadata(ctx, it.ID, patch)
+	}
+	return before, MetadataToMemory(it.ID, now.Text, meta), s.backend.Add(ctx, []vector.Item{{
+		ID: it.ID, Content: now.Text, Embedding: vecs[0], Metadata: meta}})
 }
 
 // UpdateMemory re-persists a Memory (delta update on metadata; re-embeds if text changed).
 func (s *MemoryStore) UpdateMemory(ctx context.Context, m Memory, textChanged bool) error {
 	if textChanged {
-		vecs, err := s.embedder.Embed(ctx, []string{m.Text})
+		vecs, err := s.embed(ctx, []string{m.Text})
 		if err != nil {
 			return err
 		}
@@ -1706,6 +2060,8 @@ func (s *MemoryStore) Link(ctx context.Context, srcID, dstID, rel string) error 
 	if rel == "" {
 		rel = RelRelated
 	}
+	// The journal is searched by id, so a prefix must not end up in it.
+	srcID, dstID = s.fullID(ctx, srcID), s.fullID(ctx, dstID)
 	added, err := s.linkRaw(ctx, srcID, dstID, rel)
 	if err != nil {
 		return err
@@ -1751,6 +2107,7 @@ func (s *MemoryStore) linkRaw(ctx context.Context, srcID, dstID, rel string) (bo
 }
 
 func (s *MemoryStore) Unlink(ctx context.Context, srcID, dstID, rel string) (int, error) {
+	srcID, dstID = s.fullID(ctx, srcID), s.fullID(ctx, dstID)
 	removedRels, err := s.unlinkRaw(ctx, srcID, dstID, rel)
 	if err != nil {
 		return 0, err
@@ -1824,63 +2181,74 @@ func (s *MemoryStore) Neighbors(ctx context.Context, memID, rel, direction strin
 	// yields no neighbours. Clamping it to 1 handed a caller walking a depth
 	// budget down to zero a full extra hop.
 	// Links store full ids; resolve a starting prefix when possible.
-	root := memID
+	root, rows := memID, map[string]Memory{}
 	if m, err := s.GetByID(ctx, memID); err == nil {
-		root = m.ID
+		root, rows[m.ID] = m.ID, m
+	}
+	if depth <= 0 {
+		return nil, nil
+	}
+	// Links are stored on their source only, so finding who points at a row
+	// takes a pass over all of them: one for the whole walk.
+	incoming := map[string][]string{}
+	if direction != "out" {
+		all, err := s.allMemories(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range all {
+			rows[m.ID] = m
+			for _, l := range m.Links {
+				if from := incoming[l.To]; len(from) == 0 || from[len(from)-1] != m.ID {
+					incoming[l.To] = append(from, m.ID)
+				}
+			}
+		}
 	}
 	visited := map[string]bool{root: true}
 	var results []NeighborResult
 	queue := []string{root}
+	// reach reports the edges of m that lead to `to`, one result for each.
+	reach := func(m, found Memory, to string) bool {
+		hit := false
+		for _, l := range m.Links {
+			if l.To == to && (rel == "" || l.Rel == rel) {
+				results, hit = append(results, NeighborResult{Memory: found, Rel: l.Rel}), true
+			}
+		}
+		return hit
+	}
 
 	for d := 0; d < depth && len(queue) > 0; d++ {
+		if direction == "out" {
+			var targets []string
+			for _, qid := range queue {
+				for _, l := range rows[qid].Links {
+					if rel == "" || l.Rel == rel {
+						targets = append(targets, l.To)
+					}
+				}
+			}
+			if err := s.load(ctx, rows, targets); err != nil {
+				return nil, err
+			}
+		}
 		var next []string
 		for _, qid := range queue {
-			// Outgoing links.
-			if direction == "out" || direction == "both" {
-				m, err := s.GetByID(ctx, qid)
-				if err == nil {
-					for _, l := range m.Links {
-						if rel != "" && l.Rel != rel {
-							continue
-						}
-						if visited[l.To] {
-							continue
-						}
-						nb, err := s.GetByID(ctx, l.To)
-						if err != nil {
-							continue
-						}
-						// Report one pair per parallel edge to this target.
-						for _, parallel := range m.Links {
-							if parallel.To == l.To && (rel == "" || parallel.Rel == rel) {
-								results = append(results, NeighborResult{Memory: nb, Rel: parallel.Rel})
-							}
-						}
+			if direction != "in" {
+				m := rows[qid]
+				for _, l := range m.Links {
+					nb, ok := rows[l.To]
+					if ok && !visited[l.To] && reach(m, nb, l.To) {
 						visited[l.To] = true
 						next = append(next, l.To)
 					}
 				}
 			}
-			// Incoming links: an index lookup when available, a full scan
-			// per frontier node per hop when not.
-			if direction == "in" || direction == "both" {
-				for _, other := range s.incomingCandidates(ctx, qid, rel) {
-					if visited[other.ID] {
-						continue
-					}
-					var matched []string
-					for _, l := range other.Links {
-						if l.To == qid && (rel == "" || l.Rel == rel) {
-							matched = append(matched, l.Rel)
-						}
-					}
-					if len(matched) > 0 {
-						for _, r := range matched {
-							results = append(results, NeighborResult{Memory: other, Rel: r})
-						}
-						visited[other.ID] = true
-						next = append(next, other.ID)
-					}
+			for _, id := range incoming[qid] {
+				if other := rows[id]; !visited[id] && reach(other, other, qid) {
+					visited[id] = true
+					next = append(next, id)
 				}
 			}
 		}
@@ -1902,10 +2270,40 @@ func (s *MemoryStore) Subgraph(ctx context.Context, ids []string, depth int) (Gr
 	type edgeKey struct{ from, to, rel string }
 	edgeSeen := map[edgeKey]bool{}
 
+	// Read level by level, then walk what was read.
+	rows, level := map[string]Memory{}, ids
+	for d := 0; d <= depth && len(level) > 0; d++ {
+		known := len(rows)
+		if err := s.load(ctx, rows, level); err != nil {
+			return g, err
+		}
+		if d == 0 {
+			for _, id := range ids {
+				if _, ok := rows[id]; !ok {
+					if m, err := s.GetByID(ctx, id); err == nil { // a prefix
+						rows[id], rows[m.ID] = m, m
+					}
+				}
+			}
+		}
+		if len(rows) == known {
+			break
+		}
+		var next []string
+		for _, id := range level {
+			for _, l := range rows[id].Links {
+				if _, ok := rows[l.To]; !ok {
+					next = append(next, l.To)
+				}
+			}
+		}
+		level = next
+	}
+
 	var visit func(mid string, remaining int)
 	visit = func(mid string, remaining int) {
-		m, err := s.GetByID(ctx, mid)
-		if err != nil {
+		m, ok := rows[mid]
+		if !ok {
 			return
 		}
 		if prev, ok := bestRemaining[m.ID]; ok && prev >= remaining {
@@ -1945,15 +2343,13 @@ func (s *MemoryStore) FindConflicts(ctx context.Context, memID string, threshold
 	// Single-memory scan: check the given memory against its top-12 nearest
 	// neighbours (mirrors Python's _check_conflicts).
 	if memID != "" {
-		m, err := s.GetByID(ctx, memID)
+		it, err := s.itemByID(ctx, memID)
 		if err != nil {
 			return nil, err
 		}
-		vecs, err := s.embedder.Embed(ctx, []string{m.Text})
-		if err != nil {
-			return nil, err
-		}
-		hits, err := s.backend.Query(ctx, vecs[0], 12)
+		m := MetadataToMemory(it.ID, it.Content, it.Metadata)
+		// The stored vector is the embedding of this text: no need to ask again.
+		hits, err := s.backend.Query(ctx, it.Embedding, 12)
 		if err != nil {
 			return nil, err
 		}
@@ -2015,80 +2411,7 @@ func (s *MemoryStore) Supersede(ctx context.Context, oldID, newID string) error 
 }
 
 func (s *MemoryStore) doSupersede(ctx context.Context, oldID, newID string) error {
-	// Several writes follow; fail before the first if the caller is already
-	// gone, then finish the operation even if it goes away midway, so a
-	// supersede is never left half-applied (marker without edge/journal).
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	ctx = context.WithoutCancel(ctx)
-	if oldID == newID {
-		return validationErrorf("cannot supersede a memory with itself")
-	}
-	old, err := s.GetByID(ctx, oldID)
-	if err != nil {
-		return fmt.Errorf("old_id %q: %w", oldID, err)
-	}
-	newMem, err := s.GetByID(ctx, newID)
-	if err != nil {
-		return fmt.Errorf("new_id %q: %w", newID, err)
-	}
-	if old.ID == newMem.ID {
-		return validationErrorf("cannot supersede a memory with itself")
-	}
-	if old.SupersededBy == newMem.ID {
-		return nil // idempotent
-	}
-	if old.SupersededBy != "" {
-		// Re-pointing would leave the first head's supersedes edge (and a
-		// copied pin) behind: two live heads claiming one memory.
-		return validationErrorf("%s is already superseded by %s — restore it first",
-			old.ID, old.SupersededBy)
-	}
-	// Walk the chain above newMem: reaching old means this write would close a
-	// cycle (A→B→C→A), hiding every member. Only a 2-cycle used to be caught.
-	seen := map[string]bool{}
-	for cur := newMem; cur.SupersededBy != "" && !seen[cur.ID]; {
-		if cur.SupersededBy == old.ID {
-			return validationErrorf("cycle: superseding %s by %s would close a supersede chain",
-				old.ID, newMem.ID)
-		}
-		seen[cur.ID] = true
-		next, err := s.GetByID(ctx, cur.SupersededBy)
-		if err != nil {
-			break
-		}
-		cur = next
-	}
-
-	before := old.ToDict()
-	old.SupersededBy = newMem.ID
-	old.SupersededAt = nowFloat()
-	if err := s.backend.UpdateMetadata(ctx, old.ID, MemoryToMetadata(old)); err != nil {
-		return err
-	}
-	// The pin follows the live head of the chain. Superseding a standing
-	// instruction is how you correct one, and a superseded memory is out of the
-	// working set — so without this the pinned slot silently emptied and the
-	// agent stopped seeing the rule until somebody re-pinned by hand. Trust is
-	// deliberately not inherited: both rows survive, each with its own
-	// provenance (unlike Merge, which folds two into one).
-	if old.Pinned && !newMem.Pinned {
-		pinBefore := newMem.ToDict()
-		newMem.Pinned = true
-		if err := s.backend.UpdateMetadata(ctx, newMem.ID, MemoryToMetadata(newMem)); err != nil {
-			return err
-		}
-		s.journalEntry("edit", newMem.ID, pinBefore, newMem.ToDict(),
-			map[string]any{"pinned_from": old.ID})
-	}
-	if _, err := s.linkRaw(ctx, newMem.ID, old.ID, RelSupersedes); err != nil {
-		return err
-	}
-	s.recordCall("supersede")
-	s.journalEntry("supersede", old.ID, before, old.ToDict(),
-		map[string]any{"old_id": old.ID, "new_id": newMem.ID})
-	return nil
+	return s.SupersedeMany(ctx, []string{oldID}, newID, false)
 }
 
 // Restore clears the superseded_by marker on a memory (undo a supersede) and
@@ -2137,38 +2460,33 @@ func (s *MemoryStore) Restore(ctx context.Context, memID string) (bool, error) {
 	return true, nil
 }
 
-// touchMany bumps access tracking for several memories, mirroring Python's
-// _touch_many (which collapses the writes into one Chroma update). The Go
-// backend patches metadata one id at a time; the first error is returned but
-// every memory is still attempted.
+// touchMany bumps access tracking for several memories in one write; the first
+// error is returned but every memory is still attempted.
 func (s *MemoryStore) touchMany(ctx context.Context, mems []*Memory) error {
-	if len(mems) == 0 {
+	if len(mems) == 0 || s.ReadOnly() {
 		return nil
 	}
 	now := nowFloat()
-	var firstErr error
-	for _, m := range mems {
+	patches := make([]vector.MetadataPatch, len(mems))
+	for i, m := range mems {
 		m.LastAccessed = now
 		m.AccessCount++
 		// Patch only the access fields. The memory was read earlier in the
 		// caller; writing its full metadata back would revert any change
 		// another process made to the row in between (an edit, a supersede).
-		patch := MemoryToMetadata(*m)
-		patch = map[string]string{
-			"last_accessed": patch["last_accessed"],
-			"access_count":  patch["access_count"],
-		}
-		if err := s.backend.UpdateMetadata(ctx, m.ID, patch); err != nil && firstErr == nil {
-			firstErr = err
-		}
+		full := MemoryToMetadata(*m)
+		patches[i] = vector.MetadataPatch{ID: m.ID, Meta: map[string]string{
+			"last_accessed": full["last_accessed"],
+			"access_count":  full["access_count"],
+		}}
 	}
-	return firstErr
+	return s.patchEach(ctx, patches, nil)
 }
 
-func (s *MemoryStore) resolvePrefix(ctx context.Context, prefix string) (Memory, error) {
+func (s *MemoryStore) resolvePrefix(ctx context.Context, prefix string) (vector.Item, error) {
 	all, err := s.backend.All(ctx)
 	if err != nil {
-		return Memory{}, err
+		return vector.Item{}, err
 	}
 	var matches []vector.Item
 	for _, it := range all {
@@ -2176,26 +2494,18 @@ func (s *MemoryStore) resolvePrefix(ctx context.Context, prefix string) (Memory,
 			matches = append(matches, it)
 		}
 	}
+	for _, it := range matches {
+		if it.ID == prefix { // a short id of an imported memory
+			return it, nil
+		}
+	}
 	if len(matches) == 0 {
-		return Memory{}, fmt.Errorf("no memory with prefix %q: %w", prefix, ErrNotFound)
+		return vector.Item{}, fmt.Errorf("no memory with prefix %q: %w", prefix, ErrNotFound)
 	}
 	if len(matches) > 1 {
-		return Memory{}, fmt.Errorf("ambiguous prefix %q: %d matches", prefix, len(matches))
+		return vector.Item{}, fmt.Errorf("ambiguous prefix %q: %d matches", prefix, len(matches))
 	}
-	return MetadataToMemory(matches[0].ID, matches[0].Content, matches[0].Metadata), nil
-}
-
-// expandResults performs breadth-first graph expansion of the recalled set,
-// honouring spec.Depth (multi-hop) with a per-hop spec.Decay applied to the
-// assigned spec.Score, mirroring Python's _expand_links.
-// expandResults appends graph-expanded neighbours after the top-k cut
-// (rerank=false) — the backward-compatible default.
-func (s *MemoryStore) expandResults(ctx context.Context, out []MemoryWithScore, spec *ExpandSpec, includeSuperseded bool, expl map[string]map[string]any, eligible func(Memory) bool) ([]MemoryWithScore, error) {
-	extra, err := s.collectExpansion(ctx, out, spec, includeSuperseded, expl, nil, eligible)
-	if err != nil {
-		return out, err
-	}
-	return append(out, extra...), nil
+	return matches[0], nil
 }
 
 // collectExpansion runs the breadth-first graph walk and returns only the
@@ -2222,11 +2532,12 @@ func (s *MemoryStore) collectExpansion(ctx context.Context, out []MemoryWithScor
 	for _, id := range seenIDs {
 		seen[id] = true
 	}
-	frontier := make([]string, 0, len(out))
+	frontier := make([]Memory, 0, len(out))
 	for _, r := range out {
 		seen[r.ID] = true
-		frontier = append(frontier, r.ID)
+		frontier = append(frontier, r.Memory)
 	}
+	rows := map[string]Memory{}
 	var extra []MemoryWithScore
 	added := 0
 	for hop := 1; hop <= depth; hop++ {
@@ -2234,14 +2545,21 @@ func (s *MemoryStore) collectExpansion(ctx context.Context, out []MemoryWithScor
 			break
 		}
 		hopScore := spec.Score * float32(math.Pow(float64(decay), float64(hop-1)))
-		var next []string
-		for _, mid := range frontier {
+		var targets []string
+		for _, src := range frontier {
+			for _, l := range src.Links {
+				if relAllowed(l.Rel, spec.Rels) && !seen[l.To] {
+					targets = append(targets, l.To)
+				}
+			}
+		}
+		if err := s.load(ctx, rows, targets); err != nil {
+			return nil, err
+		}
+		var next []Memory
+		for _, src := range frontier {
 			if added >= spec.Cap {
 				break
-			}
-			src, err := s.GetByID(ctx, mid)
-			if err != nil {
-				continue
 			}
 			for _, lnk := range src.Links {
 				if !relAllowed(lnk.Rel, spec.Rels) {
@@ -2250,8 +2568,8 @@ func (s *MemoryStore) collectExpansion(ctx context.Context, out []MemoryWithScor
 				if seen[lnk.To] {
 					continue
 				}
-				nb, err := s.GetByID(ctx, lnk.To)
-				if err != nil {
+				nb, ok := rows[lnk.To]
+				if !ok {
 					continue
 				}
 				if !includeSuperseded && nb.SupersededBy != "" {
@@ -2272,7 +2590,7 @@ func (s *MemoryStore) collectExpansion(ctx context.Context, out []MemoryWithScor
 				}
 				extra = append(extra, mws)
 				seen[lnk.To] = true
-				next = append(next, lnk.To)
+				next = append(next, nb)
 				added++
 				if added >= spec.Cap {
 					break
