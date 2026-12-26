@@ -146,6 +146,11 @@ func Run(ctx context.Context, store *memory.MemoryStore) ([]Check, error) {
 		}
 	}
 	checks := append(tagChecks(live, counts), linkChecks(mems, known)...)
+	indexChecks, err := linkIndexChecks(ctx, store, mems)
+	if err != nil {
+		return nil, err
+	}
+	checks = append(checks, indexChecks...)
 	for _, part := range []func() ([]Check, error){
 		func() ([]Check, error) { return sourceChecks(store, live, known) },
 		func() ([]Check, error) { return factChecks(ctx, store) },

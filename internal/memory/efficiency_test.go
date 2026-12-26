@@ -206,7 +206,8 @@ var effCases = []effCase{
 			}
 		}
 	}},
-	{"import 300 rows without vectors", cost{3, 300, 1, 0, 3}, func(tb testing.TB, s *memory.MemoryStore) func() {
+	// The scan looks for links that already point at what the file brings.
+	{"import 300 rows without vectors", cost{3, 300, 1, 1, 3}, func(tb testing.TB, s *memory.MemoryStore) func() {
 		other, _ := newMetered(tb)
 		fill(tb, other, "moved", 300, memory.RememberOpts{})
 		path := filepath.Join(tb.TempDir(), "x.ahkai")
@@ -244,7 +245,8 @@ var effCases = []effCase{
 			}
 		}
 	}},
-	{"neighbours, 2 hops both ways", cost{0, 0, 1, 1, 0}, func(tb testing.TB, s *memory.MemoryStore) func() {
+	// A row lists its incoming links too: a read per hop and no scan.
+	{"neighbours, 2 hops both ways", cost{0, 0, 3, 0, 0}, func(tb testing.TB, s *memory.MemoryStore) func() {
 		ids := fill(tb, s, "node", 21, memory.RememberOpts{})
 		for i := 1; i <= 10; i++ {
 			for _, e := range [][2]string{{ids[i], ids[0]}, {ids[i], ids[10+i]}} {
@@ -302,7 +304,8 @@ var effCases = []effCase{
 			}
 		}
 	}},
-	{"apply 100 suggested links", cost{0, 0, 0, 1, 1}, func(tb testing.TB, s *memory.MemoryStore) func() {
+	// The read is of the one row they point at, whose list they join.
+	{"apply 100 suggested links", cost{0, 0, 1, 1, 1}, func(tb testing.TB, s *memory.MemoryStore) func() {
 		ids := fill(tb, s, "node", 101, memory.RememberOpts{})
 		plan := memory.LinkPlan{Kind: "autolinks"}
 		for _, id := range ids[1:] {

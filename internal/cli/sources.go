@@ -249,7 +249,7 @@ func newSpoolCmd() *cobra.Command {
 				return err
 			}
 			if !waiting {
-				// A session-end hook asks for this even when it queued nothing.
+				// Run by hand or by a scheduler, this may well find nothing.
 				if _, err := spool.PruneFailed(cfg.StorePath, cfg.Collection, time.Now()); err != nil {
 					return err
 				}

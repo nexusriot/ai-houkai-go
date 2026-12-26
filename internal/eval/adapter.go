@@ -2,7 +2,10 @@ package eval
 
 import (
 	"context"
+	"slices"
+	"strings"
 
+	"github.com/nexusriot/ai-houkai-go/internal/cards"
 	"github.com/nexusriot/ai-houkai-go/internal/memory"
 )
 
@@ -28,6 +31,45 @@ func (a StoreAdapter) Recall(ctx context.Context, query string, k int, o RecallO
 	return hits, nil
 }
 
+// StoreResolver resolves a gold set against store: unique id prefixes, and
+// spans over the live memories of their source. Source cards are left out of
+// a span's answer, as a summary is not the passage. The memories are read
+// once, on the first span.
+func StoreResolver(ctx context.Context, store *memory.MemoryStore) Resolver {
+	var bySource map[string][]memory.Memory
+	return Resolver{
+		ID: func(id string) (string, error) {
+			if len(id) == 36 { // already a full UUID
+				return id, nil
+			}
+			mem, err := store.GetByID(ctx, id)
+			return mem.ID, err
+		},
+		Span: func(span Span) ([]string, error) {
+			if bySource == nil {
+				mems, err := store.ListRecentPage(ctx, memory.ListRecentOpts{IncludeExpired: true})
+				if err != nil {
+					return nil, err
+				}
+				bySource = map[string][]memory.Memory{}
+				for _, m := range mems {
+					if m.Source != "" && !slices.Contains(m.Tags, cards.Tag) {
+						bySource[m.Source] = append(bySource[m.Source], m)
+					}
+				}
+			}
+			var ids []string
+			want := SpanText(span.Text)
+			for _, m := range bySource[span.Source] {
+				if strings.Contains(SpanText(m.Text), want) {
+					ids = append(ids, m.ID)
+				}
+			}
+			return ids, nil
+		},
+	}
+}
+
 // storeOpts translates the harness's options into the store's.
 func storeOpts(o RecallOpts) memory.RecallOpts {
 	opts := memory.RecallOpts{
@@ -41,7 +83,7 @@ func storeOpts(o RecallOpts) memory.RecallOpts {
 		Source:         o.Source,
 		NoTouch:        true,
 	}
-	if o.Graph != nil || o.Entity != nil {
+	if o.Graph != nil || o.Entity != nil || o.Utility != nil {
 		// Start from the defaults: a bare Graph would leave the core weights
 		// zeroed and Recall rejects that.
 		w := memory.DefaultWeights()
@@ -50,6 +92,9 @@ func storeOpts(o RecallOpts) memory.RecallOpts {
 		}
 		if o.Entity != nil {
 			w.Entity = *o.Entity
+		}
+		if o.Utility != nil {
+			w.Utility = *o.Utility
 		}
 		opts.Weights = w
 	}

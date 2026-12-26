@@ -57,6 +57,11 @@ type PackResult struct {
 	Fenced           bool              `json:"fenced"`            // the block is wrapped in a content tag
 	OverheadTokens   int               `json:"overhead_tokens"`   // header, notice and tags: not in UsedTokens
 	Queries          []string          `json:"queries,omitempty"` // AutoContextPack only
+	// With SurfaceConflicts: the packed memories that contradict each other,
+	// and how many of those pairs the block says so about (the rest did not
+	// fit). Conflicts is nil when it was not asked for.
+	Conflicts      []Conflict `json:"-"`
+	ConflictsNoted int        `json:"-"`
 }
 
 // IDs returns the packed memory ids in rank order.
@@ -142,6 +147,11 @@ type PackOpts struct {
 	// Fence wraps recalled material in a tag that marks it as data, with only
 	// pinned trusted memories outside it.
 	Fence bool
+	// SurfaceConflicts says so in the block when two of the packed memories
+	// contradict each other. It chooses nothing: the same memories are packed
+	// in the same order, and each note is paid for from what is left of
+	// TokenBudget.
+	SurfaceConflicts bool
 }
 
 const defaultPackHeader = "## Relevant memory"
@@ -209,9 +219,22 @@ func (s *MemoryStore) RecallPack(ctx context.Context, query string, opts PackOpt
 		}
 	}
 
-	return packRanked(ranked, packSpec{budget: opts.TokenBudget, countFn: countFn, header: header,
+	spec := packSpec{budget: opts.TokenBudget, countFn: countFn, header: header,
 		compress: opts.Compress, compressThreshold: opts.CompressThreshold,
-		compressMinGroup: opts.CompressMinGroup, fence: opts.Fence, runs: opts.Context > 0}), nil
+		compressMinGroup: opts.CompressMinGroup, fence: opts.Fence, runs: opts.Context > 0}
+	var conflictErr error
+	if opts.SurfaceConflicts {
+		spec.conflicts = func(mems []Memory) []Conflict {
+			found, err := s.contradictionsAmong(ctx, mems)
+			conflictErr = err
+			return found
+		}
+	}
+	pack := packRanked(ranked, spec)
+	if conflictErr != nil {
+		return PackResult{}, conflictErr
+	}
+	return pack, nil
 }
 
 // DefaultTokenBudget is the budget the CLI, HTTP and MCP surfaces use when the
@@ -288,6 +311,10 @@ func packRanked(ranked []MemoryWithScore, o packSpec) PackResult {
 		}
 	}
 
+	// Before compression: saying that two packed lines disagree matters more
+	// than a summary of lines that were not packed.
+	conflicts, noted := noteConflicts(items, o, &parts, &used)
+
 	var compressedGroups []CompressedGroup
 	if o.compress && len(dropped) > 0 {
 		for _, group := range clusterByJaccard(dropped, o.compressThreshold, o.compressMinGroup) {
@@ -337,6 +364,8 @@ func packRanked(ranked []MemoryWithScore, o packSpec) PackResult {
 		CompressedGroups: compressedGroups,
 		Fenced:           o.fence && len(parts) > 0,
 		OverheadTokens:   overhead,
+		Conflicts:        conflicts,
+		ConflictsNoted:   noted,
 	}
 }
 
@@ -349,6 +378,9 @@ type packSpec struct {
 	compressMinGroup  int
 	fence             bool
 	runs              bool // hits carry their neighbouring chunks
+	// conflicts finds the contradictions among the packed memories; nil when
+	// the caller did not ask for them.
+	conflicts func([]Memory) []Conflict
 }
 
 // isStanding: a standing instruction is pinned, and from the principal.

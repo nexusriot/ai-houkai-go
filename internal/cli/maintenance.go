@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -47,9 +48,14 @@ func maintCfg(cfg Config) maintenance.Config {
 		PurgeEvery:      float64(cfg.Maintenance.PurgeEverySecs),
 		TrashTTLDays:    cfg.Maintenance.TrashTTLDays,
 		FrequencyWeight: cfg.Maintenance.Decay.FrequencyWeight,
+		UtilityWeight:   cfg.Maintenance.Decay.UtilityWeight,
 		Summarizer:      summ,
 
 		AutolinkApply:     cfg.Maintenance.Autolink.Apply,
+		LinksReindex:      cfg.Maintenance.LinksReindex,
+		BackupEvery:       float64(cfg.Maintenance.BackupEverySecs),
+		BackupKeep:        cfg.Maintenance.BackupKeep,
+		BackupDir:         cfg.Maintenance.BackupDir,
 		WakeupTokenBudget: hooksConfig().WakeupTokenBudget,
 	}
 }
@@ -94,6 +100,24 @@ func tickSummary(res maintenance.TickResult) string {
 	case res.Autolinked > 0:
 		parts = append(parts, fmt.Sprintf("auto-link linked %d", res.Autolinked))
 	}
+	switch {
+	case res.LinksErr != nil:
+		parts = append(parts, fmt.Sprintf("link index FAILED: %v", res.LinksErr))
+	case res.LinksIndexed != nil:
+		parts = append(parts, fmt.Sprintf("link index built (%d)", *res.LinksIndexed))
+	}
+	switch {
+	case res.QuotaErr != nil:
+		parts = append(parts, fmt.Sprintf("quota FAILED: %v", res.QuotaErr))
+	case res.Evicted > 0:
+		parts = append(parts, fmt.Sprintf("quota evicted %d", res.Evicted))
+	}
+	switch {
+	case res.BackupErr != nil:
+		parts = append(parts, fmt.Sprintf("backup FAILED: %v", res.BackupErr))
+	case res.BackupPath != "":
+		parts = append(parts, fmt.Sprintf("backup written to %s", res.BackupPath))
+	}
 	if res.SpoolErr != nil {
 		parts = append(parts, fmt.Sprintf("spool FAILED: %v", res.SpoolErr))
 	} else if res.SpoolProcessed > 0 {
@@ -103,6 +127,17 @@ func tickSummary(res maintenance.TickResult) string {
 		return "nothing to do (jobs not due yet)"
 	}
 	return strings.Join(parts, " | ")
+}
+
+// fmtNextBackup says when the next scheduled backup is due.
+func fmtNextBackup(last float64, everySecs int) string {
+	switch {
+	case everySecs <= 0:
+		return "disabled"
+	case last <= 0 || last+float64(everySecs) <= float64(time.Now().Unix()):
+		return "now (overdue)"
+	}
+	return fmtTS(last + float64(everySecs))
 }
 
 func fmtTS(ts float64) string {
@@ -137,6 +172,10 @@ func newMaintTickCmd() *cobra.Command {
 			statePath, _, _ := cfg.MaintPaths()
 			res := maintenance.Tick(cmd.Context(), store, store, maintCfg(cfg), statePath, float64(time.Now().Unix()))
 			fmt.Printf("Tick complete: %s\n", tickSummary(res))
+			if res.BackupErr != nil {
+				fmt.Fprintf(cmd.ErrOrStderr(), "  Backup error: %v\n", res.BackupErr)
+				return errors.Join(res.Err, fmt.Errorf("backup: %w", res.BackupErr))
+			}
 			return res.Err
 		},
 	}
@@ -276,6 +315,9 @@ func newMaintStatusCmd() *cobra.Command {
 			fmt.Printf("  Total decayed:   %d\n", state.TotalDecayed)
 			fmt.Printf("  Total reflected: %d\n", state.TotalReflected)
 			fmt.Println(line)
+			fmt.Printf("  Last backup:     %s\n", fmtTS(state.LastBackupAt))
+			fmt.Printf("  Next backup:     %s\n", fmtNextBackup(state.LastBackupAt, cfg.Maintenance.BackupEverySecs))
+			fmt.Println(line)
 			fmt.Printf("  Interval:        %ds\n", cfg.Maintenance.IntervalSecs)
 			fmt.Printf("  Reflect:         %v\n", cfg.Maintenance.Reflect)
 			fmt.Printf("  State file:      %s\n", statePath)
@@ -285,6 +327,11 @@ func newMaintStatusCmd() *cobra.Command {
 				reinf = fmt.Sprintf("on (frequency_weight=%g)", cfg.Maintenance.Decay.FrequencyWeight)
 			}
 			fmt.Printf("  Reinforcement:   %s\n", reinf)
+			feedback := "off"
+			if cfg.Maintenance.Decay.UtilityWeight != 0 {
+				feedback = fmt.Sprintf("on (utility_weight=%g)", cfg.Maintenance.Decay.UtilityWeight)
+			}
+			fmt.Printf("  Feedback:        %s\n", feedback)
 			return nil
 		},
 	}

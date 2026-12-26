@@ -2,6 +2,8 @@
 package memory
 
 import (
+	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -15,6 +17,8 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
+	"github.com/nexusriot/ai-houkai-go/internal/encrypt"
+	"github.com/nexusriot/ai-houkai-go/internal/inflight"
 	"github.com/nexusriot/ai-houkai-go/internal/vector"
 )
 
@@ -34,6 +38,12 @@ type ImportOpts struct {
 	OnConflict        ImportConflictPolicy
 	RegenerateVectors bool
 	DryRun            bool
+	// Key opens an archive sealed with another key than the store's.
+	Key string
+	// Evict lets the rows replace the least valuable memories of a store
+	// with a cap, whatever its policy; without it what does not fit is
+	// refused.
+	Evict bool
 }
 
 // ImportSummary is the result of MemoryStore.Import.
@@ -67,6 +77,9 @@ func (s *MemoryStore) Import(ctx context.Context, path string, opts ImportOpts) 
 		opts.OnConflict = ImportSkip
 	}
 	var summary ImportSummary
+	if err := s.refuseWithinScope("import"); err != nil {
+		return summary, err
+	}
 	if err := validateChoice(string(opts.OnConflict), ImportPolicies, "on_conflict"); err != nil {
 		return summary, err
 	}
@@ -77,15 +90,27 @@ func (s *MemoryStore) Import(ctx context.Context, path string, opts ImportOpts) 
 	}
 	defer f.Close()
 	s.recordCall("import")
-	gr, err := gzip.NewReader(f)
+	archive, err := s.archiveText(path, f, opts.Key)
+	if err != nil {
+		return summary, err
+	}
+	gr, err := gzip.NewReader(archive)
 	if err != nil {
 		return summary, fmt.Errorf("%s: not gzipped (%w)", path, err)
 	}
 	defer gr.Close()
-	dec := json.NewDecoder(gr)
+	lines := bufio.NewReader(gr)
 
 	var header ExportHeader
-	if err := dec.Decode(&header); err != nil {
+	headerLine, err := lines.ReadBytes('\n')
+	if err != nil && err != io.EOF {
+		return summary, fmt.Errorf("%s: not a gzipped ai-houkai export (%w)", path, err)
+	}
+	// An object, and nothing else: "[]", "5" and "null" are not a header.
+	if trimmed := bytes.TrimSpace(headerLine); len(trimmed) == 0 || trimmed[0] != '{' {
+		return summary, fmt.Errorf("%s: missing/bad format header", path)
+	}
+	if err := json.Unmarshal(headerLine, &header); err != nil {
 		return summary, fmt.Errorf("%s: bad header: %w", path, err)
 	}
 	if header.Format != "ai-houkai/export" {
@@ -123,20 +148,35 @@ func (s *MemoryStore) Import(ctx context.Context, path string, opts ImportOpts) 
 
 	// Decode before writing so the error policy can check every collision,
 	// including repeated IDs inside the archive, without a partial import.
+	//
+	// A row is a line, as upstream reads it: one that is not JSON, or not an
+	// object, is reported and the rows after it are still read. An archive
+	// that cannot be read to its end (cut short, or changed in the middle)
+	// is refused whole, before anything is written.
 	var rows []map[string]any
-	for {
-		var row map[string]any
-		if err := dec.Decode(&row); err != nil {
-			if err == io.EOF {
-				break
+	for lineno := 2; ; lineno++ {
+		line, rerr := lines.ReadBytes('\n')
+		if rerr != nil && rerr != io.EOF {
+			return summary, fmt.Errorf("%s: truncated archive (%w)", path, rerr)
+		}
+		if line = bytes.TrimSpace(line); len(line) > 0 {
+			var row map[string]any
+			if err := json.Unmarshal(line, &row); err != nil {
+				msg := "bad json: " + err.Error()
+				if line[0] != '{' && json.Valid(line) {
+					msg = "row is not an object"
+				}
+				summary.Errors = append(summary.Errors, ImportRowError{ID: fmt.Sprintf("line:%d", lineno), Msg: msg})
+			} else if row == nil {
+				summary.Errors = append(summary.Errors, ImportRowError{ID: fmt.Sprintf("line:%d", lineno),
+					Msg: "row is not an object"})
+			} else {
+				rows = append(rows, row)
 			}
-			if opts.OnConflict == ImportErrorPolicy {
-				return summary, fmt.Errorf("%s: bad import row: %w", path, err)
-			}
-			summary.Errors = append(summary.Errors, ImportRowError{ID: "?", Msg: err.Error()})
+		}
+		if rerr == io.EOF {
 			break
 		}
-		rows = append(rows, row)
 	}
 	ids := make([]string, 0, len(rows))
 	for _, row := range rows {
@@ -176,11 +216,55 @@ func (s *MemoryStore) Import(ctx context.Context, path string, opts ImportOpts) 
 		}
 	}
 
+	if !opts.DryRun {
+		// What is written and its journal entries are one step for a backup.
+		var done func()
+		if ctx, done, err = s.whole(ctx); err != nil {
+			return summary, err
+		}
+		defer done()
+		// A process that dies half-way leaves its marker, and with it the
+		// word that the link index may be behind the rows.
+		defer inflight.Begin(s.marker)()
+	}
+	if s.cfg.MaxMemories != 0 {
+		// Room for all that is new, before the first row: an import is not
+		// written in part, and does not evict what it is about to overwrite.
+		unique := map[string]bool{}
+		for _, id := range ids {
+			unique[id] = true
+		}
+		fresh := len(unique) - len(existing)
+		if opts.OnConflict == ImportRename {
+			fresh = len(rows)
+		}
+		if !(opts.DryRun && opts.Evict) {
+			keep := make([]string, 0, len(existing))
+			for id := range existing {
+				keep = append(keep, id)
+			}
+			if err := s.makeRoom(ctx, fresh, keep, &opts.Evict); err != nil {
+				return summary, err
+			}
+		}
+	}
+	ctx = waiveQuota(ctx)
 	restore := s.AsActor("import")
 	defer restore()
 
 	w := importWriter{s: s, opts: opts, useVectors: useVectors, summary: &summary,
 		existing: existing, renames: map[string]string{}}
+	// Rows link to rows that come later in the file, so the other ends are
+	// written once, at the end. Rows that were here before may point at ids
+	// the file brings; into an empty collection there are none to look for.
+	before, _ := s.backend.Count(ctx)
+	ctx, linked := s.deferEdges(ctx)
+	defer func() {
+		if before > 0 {
+			s.linksRestore(ctx, w.written)
+		}
+		linked(ctx)
+	}()
 	for _, row := range rows {
 		if err := w.add(ctx, row); err != nil {
 			return summary, err
@@ -287,6 +371,11 @@ func (w *importWriter) add(ctx context.Context, row map[string]any) error {
 				r.vec[i] = float32(f)
 			}
 		}
+	}
+	// An archive is one more way in: what the tier takes out of a write it
+	// takes out of a row.
+	if err := w.s.privateRow(&r); err != nil {
+		return err
 	}
 
 	if w.queued[r.mem.ID] {
@@ -408,10 +497,18 @@ func (s *MemoryStore) checkVector(vec []float32) error {
 
 // Undo reverses a single journal entry where possible. Returns true on success.
 func (s *MemoryStore) Undo(ctx context.Context, e JournalEntry) (bool, error) {
-	if s.journal == nil || e.Scope != s.journal.Scope {
+	if s.journal == nil || e.Scope != s.journal.Scope || !s.journaledInScope(e) {
 		return false, nil
 	}
+	ctx, done, err := s.whole(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer done()
 	switch e.Op {
+	case "feedback":
+		return s.undoFeedback(ctx, e)
+
 	case "remember":
 		ok, err := s.Forget(ctx, e.ID)
 		if err != nil || !ok {
@@ -434,7 +531,8 @@ func (s *MemoryStore) Undo(ctx context.Context, e JournalEntry) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if err := s.backend.Add(ctx, []vector.Item{{
+		// What comes back was here before: the cap is not asked again.
+		if err := s.backend.Add(waiveQuota(ctx), []vector.Item{{
 			ID:        mem.ID,
 			Content:   mem.Text,
 			Embedding: vecs[0],
@@ -442,11 +540,13 @@ func (s *MemoryStore) Undo(ctx context.Context, e JournalEntry) (bool, error) {
 		}}); err != nil {
 			return false, err
 		}
+		// Links that pointed at it stayed on their sources.
+		s.linksRestore(ctx, []string{mem.ID})
 		// Trash deletes through Forget, so undoing that entry brings the row
 		// back — and a trash entry for a live memory is a recovery point that
 		// recovers nothing, while making TrashRestore a no-op on the newer row.
 		// Drop it; a plain forget has nothing to drop.
-		if _, err := s.TrashPurge(mem.ID); err != nil {
+		if _, err := s.trashPurge(ctx, mem.ID); err != nil {
 			return false, err
 		}
 		s.journalEntry("undo", mem.ID, nil, mem.ToDict(), map[string]any{"of": e.TS, "of_op": e.Op})
@@ -464,7 +564,8 @@ func (s *MemoryStore) Undo(ctx context.Context, e JournalEntry) (bool, error) {
 		// fields, and a journal round-trip changes JSON numeric types.
 		currentState := MemoryToMetadata(current)
 		afterState := MemoryToMetadata(MemoryFromDict(e.After))
-		for _, key := range []string{"last_accessed", "access_count", "chunk_index"} {
+		for _, key := range []string{"last_accessed", "access_count", "chunk_index",
+			"fb_pos", "fb_neg", "fb_at"} {
 			delete(currentState, key)
 			delete(afterState, key)
 		}
@@ -474,9 +575,11 @@ func (s *MemoryStore) Undo(ctx context.Context, e JournalEntry) (bool, error) {
 		restored := MemoryFromDict(e.Before)
 		restored.ChunkIndex = current.ChunkIndex
 		restored.LastAccessed, restored.AccessCount = current.LastAccessed, current.AccessCount
+		// What was said about the memory since was not part of the edit.
+		restored.FbPos, restored.FbNeg, restored.FbAt = current.FbPos, current.FbNeg, current.FbAt
 		// Always re-embed: the edit may have changed the text, and
 		// re-embedding unchanged text is harmless (matches Python).
-		if err := s.UpdateMemory(ctx, restored, true); err != nil {
+		if err := s.UpdateMemory(waiveQuota(ctx), restored, true); err != nil {
 			return false, err
 		}
 		s.journalEntry("undo", e.ID, current.ToDict(), restored.ToDict(),
@@ -527,7 +630,7 @@ func (s *MemoryStore) Undo(ctx context.Context, e JournalEntry) (bool, error) {
 		if err != nil || len(removed) == 0 {
 			return false, err
 		}
-		s.journalEntry("undo", e.ID, nil, nil, map[string]any{"of": e.TS, "of_op": e.Op})
+		s.journalEntry("undo", e.ID, nil, nil, undoneEdgeMeta(e))
 		return true, nil
 
 	case "unlink":
@@ -570,7 +673,7 @@ func (s *MemoryStore) Undo(ctx context.Context, e JournalEntry) (bool, error) {
 		if !addedAny {
 			return false, nil
 		}
-		s.journalEntry("undo", e.ID, nil, nil, map[string]any{"of": e.TS, "of_op": e.Op})
+		s.journalEntry("undo", e.ID, nil, nil, undoneEdgeMeta(e))
 		return true, nil
 	}
 	// reflect / decay / import / export / undo themselves are not undoable.
@@ -621,7 +724,7 @@ func importProblem(meta map[string]any) error {
 	}
 	numbers := map[string]float64{}
 	for _, name := range []string{"importance", "polarity", "created_at", "last_accessed", "access_count",
-		"superseded_at", "expires_at", "valid_from", "valid_until"} {
+		"superseded_at", "expires_at", "valid_from", "valid_until", "fb_pos", "fb_neg", "fb_at"} {
 		v, isNum := meta[name].(float64)
 		if !isNum && meta[name] != nil {
 			return fmt.Errorf("%s must be a number", name)
@@ -678,4 +781,31 @@ func importProblem(meta map[string]any) error {
 		}
 	}
 	return nil
+}
+
+// archiveText is what an archive holds once opened: the file itself, or, for
+// a sealed one, what the store's key (or key, when it was sealed with
+// another) opens. A sealed archive is opened whole before a line of it is
+// handed on, so a wrong key or a damaged file is known before anything is
+// read from it.
+func (s *MemoryStore) archiveText(path string, f *os.File, key string) (io.Reader, error) {
+	if !encrypt.IsEncryptedArchive(path) {
+		return f, nil
+	}
+	cipher := s.cipher
+	if key != "" {
+		var err error
+		if cipher, err = encrypt.NewCipher(key); err != nil {
+			return nil, err
+		}
+	}
+	if cipher == nil {
+		return nil, encrypt.KeyErrorf("%s: this archive is encrypted — open the store with its key (%s or %s), or pass key=",
+			path, encrypt.KeyEnv, encrypt.KeyFileEnv)
+	}
+	var plain bytes.Buffer
+	if err := cipher.DecryptFile(f, &plain, path); err != nil {
+		return nil, err
+	}
+	return &plain, nil
 }

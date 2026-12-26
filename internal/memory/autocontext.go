@@ -126,6 +126,9 @@ type AutoContextOpts struct {
 	// marks the block as recorded data (see PackOpts).
 	SanitizeQuery bool
 	Fence         bool
+	// Weights are the hybrid weights of every fan-out query; the zero value
+	// means the defaults.
+	Weights HybridWeights
 }
 
 // AutoContextPack fans out recall over the task plus its extracted key phrases,
@@ -140,6 +143,9 @@ func (s *MemoryStore) AutoContextPack(ctx context.Context, task string, opts Aut
 	// DefaultTokenBudget and the 3-phrase default for an *absent* value; a
 	// negative MaxPhrases is rejected by FanoutQueries below rather than
 	// quietly meaning something, so there is nothing to clamp here.
+	if err := encodable(task, "task"); err != nil {
+		return PackResult{}, err
+	}
 	if opts.Mode == "" {
 		opts.Mode = ModeHybrid
 	}
@@ -176,6 +182,7 @@ func (s *MemoryStore) AutoContextPack(ctx context.Context, task string, opts Aut
 		res, err := s.Recall(ctx, q, 10, RecallOpts{
 			Mode: opts.Mode, MinCosine: opts.MinCosine, NoTouch: true,
 			LexicalIndex: opts.LexicalIndex, MinTrust: opts.MinTrust, queryVec: vecs[i],
+			Weights: opts.Weights,
 		})
 		if err != nil {
 			return PackResult{}, err

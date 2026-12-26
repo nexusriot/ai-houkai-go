@@ -102,6 +102,9 @@ func factText(value, name string, limit int) (string, error) {
 	if strings.Contains(value, "\x00") {
 		return "", validationErrorf("%s must not contain NUL", name)
 	}
+	if err := encodable(value, name); err != nil {
+		return "", err
+	}
 	value = strings.Join(strings.Fields(value), " ")
 	if utf8.RuneCountInString(value) > limit {
 		return "", validationErrorf("%s is limited to %d characters", name, limit)
@@ -439,6 +442,8 @@ func (s *MemoryStore) FactAssert(ctx context.Context, subject, predicate, object
 	if object, err = factText(object, "object", maxFactObject); err != nil {
 		return none, err
 	}
+	// As it will be stored, so that saying it again is seen to be the same.
+	object = s.RedactText(object)
 	if predicate, err = NormalisePredicate(predicate); err != nil {
 		return none, err
 	}
@@ -521,7 +526,16 @@ func (s *MemoryStore) FactAssert(ctx context.Context, subject, predicate, object
 		if o.vec != nil {
 			vecs = [][]float32{o.vec}
 		}
-		if err := s.addBuilt(ctx, []Memory{fact}, vecs); err != nil {
+		// Room is made first, and not from the facts it is told against.
+		keep := make([]string, len(family))
+		for i, m := range family {
+			keep[i] = m.ID
+		}
+		roomy, err := s.RoomFor(ctx, 1, keep)
+		if err != nil {
+			return none, err
+		}
+		if err := s.addBuilt(roomy, []Memory{fact}, vecs); err != nil {
 			return none, err
 		}
 	} else {

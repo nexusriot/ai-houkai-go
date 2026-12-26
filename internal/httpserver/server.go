@@ -79,7 +79,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"math"
 	"net"
 	"net/http"
@@ -87,6 +86,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -112,7 +112,12 @@ func errStatus(status int, format string, args ...any) *httpError {
 
 // Server wraps a MemoryStore with the HTTP routing table and optional auth.
 type Server struct {
-	store      *memory.MemoryStore
+	// store is the store of the request being served: the server's own,
+	// narrowed to the scope the request names (scope.go). It is read and set
+	// only under storeMu; what runs outside the lock uses whole.
+	store *memory.MemoryStore
+	// whole is the store the server was started with.
+	whole      *memory.MemoryStore
 	path       string
 	collection string
 	token      string
@@ -132,7 +137,7 @@ type Server struct {
 // New builds a Server. path/collection are reported by /health and /stats;
 // token (when non-empty) gates every route except /health and /ready.
 func New(store *memory.MemoryStore, path, collection, token string) *Server {
-	return &Server{store: store, path: path, collection: collection, token: token}
+	return &Server{store: store, whole: store, path: path, collection: collection, token: token}
 }
 
 // Handler returns the routed http.Handler with auth + panic recovery applied.
@@ -180,8 +185,18 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /trash/restore", s.wrap(s.trashRestore))
 	mux.HandleFunc("POST /trash/purge", s.wrap(s.trashPurge))
 	s.sourceRoutes(mux)
+	for _, add := range extraRoutes {
+		add(s, mux)
+	}
 	return s.middleware(mux)
 }
+
+// extraRoutes are routes registered by the file that defines them (from an
+// init function), so adding one touches no shared list.
+var extraRoutes []func(*Server, *http.ServeMux)
+
+// registerRoutes adds a group of routes to every Handler.
+func registerRoutes(add func(*Server, *http.ServeMux)) { extraRoutes = append(extraRoutes, add) }
 
 // ListenAndServe binds host:port and serves until ctx is cancelled.
 func (s *Server) ListenAndServe(ctx context.Context, host string, port int) error {
@@ -272,8 +287,7 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if rec := recover(); rec != nil {
-				log.Printf("ai-houkai http: panic: %v", rec)
-				writeJSON(w, 500, map[string]any{"error": fmt.Sprintf("%v", rec)})
+				writeJSON(w, 500, internalError(r, fmt.Sprintf("panic: %v", rec)))
 			}
 		}()
 		// Order matters: browser and rebinding refusals come before auth, so
@@ -313,7 +327,7 @@ func (c *captureWriter) WriteHeader(status int) {
 	}
 	c.wroteHeader = true
 	c.status = status
-	c.json = strings.HasPrefix(c.Header().Get("Content-Type"), "application/json")
+	c.json = passesThrough(c.Header().Get("Content-Type"))
 	if c.json {
 		c.ResponseWriter.WriteHeader(status)
 	}
@@ -368,7 +382,7 @@ func (s *Server) wrapUnlocked(fn apiFunc) http.HandlerFunc {
 func (s *Server) serve(fn apiFunc, call func(apiFunc, *http.Request) (int, any, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if c, ok := capabilities.ForRoute(r.Pattern); ok {
-			if refused := capabilities.Refuse(c, s.store.ReadOnly(), capabilities.ProfileFull); refused != nil {
+			if refused := capabilities.Refuse(c, s.whole.ReadOnly(), capabilities.ProfileFull); refused != nil {
 				writeJSON(w, 403, refused)
 				return
 			}
@@ -384,6 +398,16 @@ func (s *Server) serve(fn apiFunc, call func(apiFunc, *http.Request) (int, any, 
 				writeJSON(w, he.status, map[string]any{"error": he.msg})
 				return
 			}
+			// A full store: nothing is wrong with the request.
+			if full, ok := memory.AsQuotaExceeded(err); ok {
+				writeJSON(w, 507, full.ToDict())
+				return
+			}
+			// Somebody holds the store for a whole-store operation.
+			if errors.Is(err, memory.ErrStoreBusy) {
+				writeJSON(w, 503, map[string]any{"error": err.Error(), "code": "busy"})
+				return
+			}
 			// Store-level validation (bad mode/type/rel/polarity …) is caller
 			// error, not an internal fault (mirrors Python's ValueError → 400).
 			if memory.IsValidationError(err) {
@@ -394,10 +418,10 @@ func (s *Server) serve(fn apiFunc, call func(apiFunc, *http.Request) (int, any, 
 				writeJSON(w, 404, map[string]any{"error": err.Error()})
 				return
 			}
-			writeJSON(w, 500, map[string]any{"error": fmt.Sprintf("%T: %v", err, err)})
+			writeFailure(w, r, err)
 			return
 		}
-		writeJSON(w, status, payload)
+		writePayload(w, status, payload)
 	}
 }
 
@@ -422,6 +446,12 @@ func (s *Server) callLocked(fn apiFunc, r *http.Request) (status int, payload an
 			status, payload, err = 0, nil, he
 		}
 	}()
+	// The scope is the store's while the request runs.
+	leave, err := s.enterScope(r)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer leave()
 	return fn(r)
 }
 
@@ -436,7 +466,7 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 }
 
 func (s *Server) health(r *http.Request) (int, any, error) {
-	n, err := s.store.Count(r.Context())
+	n, err := s.whole.Count(r.Context())
 	if err != nil {
 		return 0, nil, err
 	}
@@ -454,8 +484,8 @@ func (s *Server) ready(r *http.Request) (int, any, error) {
 	// overall flag and a per-check ok bool. Raw error strings, provider
 	// latency/dim, and paths are withheld so an unauthenticated probe can't
 	// enumerate backend internals — use `houkai doctor` for the detailed
-	// report. The cacheTTL bounds embed calls under rapid polling.
-	rep := s.store.Readiness(r.Context(), 5*time.Second)
+	// report.
+	rep := s.readiness(r)
 	status := 200
 	if b, _ := rep["ready"].(bool); !b {
 		status = 503
@@ -482,6 +512,9 @@ func (s *Server) stats(r *http.Request) (int, any, error) {
 	}
 	st["path"] = s.path
 	st["collection"] = s.collection
+	// Upstream's /stats names the size "count"; "total" is what this port
+	// said before, kept for whoever reads it.
+	st["count"] = st["total"]
 	return 200, st, nil
 }
 
@@ -490,7 +523,11 @@ func (s *Server) metrics(r *http.Request) (int, any, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	return 200, m, nil
+	quota, err := s.store.QuotaStatus(r.Context())
+	if err != nil {
+		return 0, nil, err
+	}
+	return metricsPayload(r, m, quota)
 }
 
 func (s *Server) purgeExpired(r *http.Request) (int, any, error) {
@@ -512,7 +549,7 @@ func (s *Server) purgeExpired(r *http.Request) (int, any, error) {
 
 func journalEntryDict(e memory.JournalEntry) map[string]any {
 	return map[string]any{
-		"ts": e.TS, "op": string(e.Op), "actor": e.Actor, "id": e.ID,
+		"seq": e.Seq, "ts": e.TS, "op": string(e.Op), "actor": e.Actor, "id": e.ID,
 		"before": e.Before, "after": e.After, "meta": e.Meta,
 		"summary": e.Summary(),
 	}
@@ -614,6 +651,7 @@ func (s *Server) remember(r *http.Request) (int, any, error) {
 	}
 	opts.ValidFrom, opts.ValidUntil = bodyF64Ptr(b, "valid_from"), bodyF64Ptr(b, "valid_until")
 	opts.ExpiresAt, opts.TTLSeconds = bodyF64Ptr(b, "expires_at"), bodyF64Ptr(b, "ttl_seconds")
+	evicted := s.store.QuotaEvicted()
 	mem, stored, conflicts, err := s.store.Remember(r.Context(), text, opts)
 	if err != nil {
 		var ce *memory.ConflictError
@@ -635,8 +673,12 @@ func (s *Server) remember(r *http.Request) (int, any, error) {
 		out["stored"] = false
 		return 200, out, nil
 	}
+	s.store.NoteWrite(r.Context(), []string{mem.ID})
 	out := memDict(mem)
 	out["stored"] = true
+	if n := s.store.QuotaEvicted() - evicted; n > 0 {
+		out["evicted"] = n // what the write moved out, absent when it was none
+	}
 	return 201, out, nil
 }
 
@@ -676,8 +718,9 @@ func (s *Server) rememberMany(r *http.Request) (int, any, error) {
 		ri.ExpiresAt, ri.TTLSeconds = bodyF64Ptr(it, "expires_at"), bodyF64Ptr(it, "ttl_seconds")
 		items = append(items, ri)
 	}
-	batchSize := bodyInt(b, "batch_size", 128)
+	batchSize := bodyInt(b, "batch_size", 256)
 	started := float64(time.Now().UnixNano()) / 1e9
+	evicted := s.store.QuotaEvicted()
 	mems, err := s.store.RememberMany(
 		r.Context(), items, batchSize,
 		memory.ConflictPolicy(bodyStr(b, "on_conflict", "")),
@@ -686,6 +729,7 @@ func (s *Server) rememberMany(r *http.Request) (int, any, error) {
 	if err != nil {
 		return 0, nil, err // validation (raise / bad item) → 400 via wrap
 	}
+	s.store.NoteWritten(r.Context(), mems, started)
 	out := make([]map[string]any, len(mems))
 	// `stored` is how many rows the batch CREATED. An idempotent replay returns
 	// the pre-existing rows, and reporting len(mems) told the client it had
@@ -702,7 +746,11 @@ func (s *Server) rememberMany(r *http.Request) (int, any, error) {
 	if len(created) == 0 {
 		status = 200
 	}
-	return status, map[string]any{"stored": len(created), "memories": out}, nil
+	payload := map[string]any{"stored": len(created), "memories": out}
+	if n := s.store.QuotaEvicted() - evicted; n > 0 {
+		payload["evicted"] = n
+	}
+	return status, payload, nil
 }
 
 func (s *Server) getOne(r *http.Request) (int, any, error) {
@@ -713,6 +761,7 @@ func (s *Server) getOne(r *http.Request) (int, any, error) {
 	if err != nil {
 		return 0, nil, err
 	}
+	_, _ = s.store.NoteUse(r.Context(), []string{mem.ID}, "opened")
 	return 200, memDict(mem), nil
 }
 
@@ -800,6 +849,7 @@ func (s *Server) edit(r *http.Request) (int, any, error) {
 
 func (s *Server) forget(r *http.Request) (int, any, error) {
 	id := r.PathValue("id")
+	_, _ = s.store.NoteUse(r.Context(), []string{id}, "forgotten") // before it goes
 	ok, err := s.store.Forget(r.Context(), id)
 	if err != nil {
 		return 0, nil, err
@@ -849,6 +899,7 @@ func (s *Server) recall(r *http.Request) (int, any, error) {
 	if err != nil {
 		return 0, nil, err
 	}
+	s.store.NoteRecalled(r.Context(), query, hits, opts)
 	payload := map[string]any{}
 	if len(hits) > 0 && hits[0].Explain["_query"] != nil {
 		payload["query"] = hits[0].Explain["_query"]
@@ -917,11 +968,14 @@ func (s *Server) recallPack(r *http.Request) (int, any, error) {
 		ExcludeTags:   strList(b, "exclude_tags"),
 		NoTouch:       !bodyBoolDef(b, "touch", true),
 		Header:        headerArg(b),
+
+		SurfaceConflicts: bodyBool(b, "surface_conflicts"),
 	}
 	res, err := s.store.RecallPack(r.Context(), query, packOpts)
 	if err != nil {
 		return 0, nil, err
 	}
+	s.store.NotePacked(r.Context(), query, res, packOpts)
 	return 200, packResponse(res), nil
 }
 
@@ -964,6 +1018,9 @@ func packResponse(res memory.PackResult) map[string]any {
 		}
 		out["compressed_groups"] = groups
 	}
+	for k, v := range res.ConflictInfo() {
+		out[k] = v
+	}
 	return out
 }
 
@@ -990,10 +1047,12 @@ func (s *Server) autoContext(r *http.Request) (int, any, error) {
 		SanitizeQuery:     sanitizeBody(b),
 		Fence:             bodyBool(b, "fence"),
 		Header:            headerArg(b),
+		Weights:           weightsFromBody(b),
 	})
 	if err != nil {
 		return 0, nil, err
 	}
+	s.store.NotePackedTask(r.Context(), task, res, bodyBoolDef(b, "touch", true))
 	out := packResponse(res)
 	out["queries"] = res.Queries
 	return 200, out, nil
@@ -1018,6 +1077,7 @@ func (s *Server) link(r *http.Request) (int, any, error) {
 		}
 		return 0, nil, err // validation → 400 via wrap
 	}
+	_, _ = s.store.NoteUse(r.Context(), []string{src, dst}, "linked")
 	return 200, map[string]any{"ok": true}, nil
 }
 
@@ -1060,6 +1120,7 @@ func (s *Server) supersede(r *http.Request) (int, any, error) {
 		}
 		return 0, nil, err // validation (self/cycle) → 400 via wrap
 	}
+	_, _ = s.store.NoteUse(r.Context(), []string{oldID}, "superseded")
 	return 200, map[string]any{"ok": true}, nil
 }
 
@@ -1127,8 +1188,8 @@ func (s *Server) subgraph(r *http.Request) (int, any, error) {
 	return 200, map[string]any{"nodes": nodes, "edges": edges}, nil
 }
 
-// undo reverses a journaled mutation: the newest, one by exact ts, or the
-// newest touching a given memory.
+// undo reverses a journaled mutation: the newest, one by number or exact ts,
+// or the newest touching a given memory.
 func (s *Server) undo(r *http.Request) (int, any, error) {
 	b, err := readBody(r)
 	if err != nil {
@@ -1139,7 +1200,11 @@ func (s *Server) undo(r *http.Request) (int, any, error) {
 		return 0, nil, errStatus(409, "journaling is disabled — nothing to undo")
 	}
 	var entry *memory.JournalEntry
-	if p := bodyFloatPtr(b, "ts"); p != nil {
+	if seq, given := bodySeq(b); given {
+		if entry = j.FindBySeq(seq); entry == nil {
+			return 0, nil, errStatus(404, "no journal entry with seq=%d", seq)
+		}
+	} else if p := bodyFloatPtr(b, "ts"); p != nil {
 		ts := bodyFloat(b, "ts", 0)
 		found, ferr := j.FindByTS(ts, 1e-3)
 		if ferr != nil || found == nil {
@@ -1159,7 +1224,7 @@ func (s *Server) undo(r *http.Request) (int, any, error) {
 		return 0, nil, err
 	}
 	return 200, map[string]any{"ok": ok, "op": string(entry.Op), "id": entry.ID,
-		"ts": entry.TS, "actor": entry.Actor}, nil
+		"ts": entry.TS, "seq": entry.Seq, "actor": entry.Actor}, nil
 }
 
 // nuke deletes every memory, guarded by an explicit confirm string so a stray
@@ -1233,7 +1298,7 @@ func (s *Server) export(r *http.Request) (int, any, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	path, err := requireStr(b, "path")
+	path, err := diskPath(b)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -1253,7 +1318,7 @@ func (s *Server) export(r *http.Request) (int, any, error) {
 		Since:             since,
 	})
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, diskError("export", path, err)
 	}
 	return 200, summary, nil
 }
@@ -1266,7 +1331,7 @@ func (s *Server) importArchive(r *http.Request) (int, any, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	path, err := requireStr(b, "path")
+	path, err := diskPath(b)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -1274,6 +1339,7 @@ func (s *Server) importArchive(r *http.Request) (int, any, error) {
 		OnConflict:        memory.ImportConflictPolicy(bodyStr(b, "on_conflict", "")),
 		RegenerateVectors: bodyBool(b, "regenerate_vectors"),
 		DryRun:            bodyBool(b, "dry_run"),
+		Evict:             bodyBool(b, "evict"),
 	})
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -1285,6 +1351,9 @@ func (s *Server) importArchive(r *http.Request) (int, any, error) {
 		var conflict *memory.ImportConflictError
 		if errors.As(err, &conflict) {
 			return 0, nil, errStatus(409, "%s", err.Error())
+		}
+		if errors.As(err, new(syscall.Errno)) {
+			return 0, nil, diskError("import", path, err)
 		}
 		return 0, nil, errStatus(400, "%s", err.Error())
 	}
@@ -1374,13 +1443,15 @@ func (s *Server) recallParams(r *http.Request) (string, memory.RecallOpts, int, 
 	}, qsInt(r, "k", 5), nil
 }
 
-// weightsFromBody builds HybridWeights from the body's `graph` and `entity_weight`.
+// weightsFromBody builds HybridWeights from the body's `graph`, `entity_weight`
+// and `utility_weight`.
 // It starts from DefaultWeights so exposing only these add-ons doesn't zero the
 // core weights (which Recall would reject). Absent → zero value,
 // which Recall replaces with DefaultWeights.
 func weightsFromBody(b map[string]any) memory.HybridWeights {
 	graph, entity := bodyFloatPtr(b, "graph"), bodyFloatPtr(b, "entity_weight")
-	if graph == nil && entity == nil {
+	utility := bodyFloatPtr(b, "utility_weight")
+	if graph == nil && entity == nil && utility == nil {
 		return memory.HybridWeights{}
 	}
 	w := memory.DefaultWeights()
@@ -1389,6 +1460,9 @@ func weightsFromBody(b map[string]any) memory.HybridWeights {
 	}
 	if entity != nil {
 		w.Entity = *entity
+	}
+	if utility != nil {
+		w.Utility = *utility
 	}
 	return w
 }
@@ -1438,7 +1512,7 @@ func memDict(m memory.Memory) map[string]any {
 	if m.ExpiresAt != 0 {
 		expiresAt = m.ExpiresAt
 	}
-	return map[string]any{
+	out := map[string]any{
 		"id":            m.ID,
 		"text":          m.Text,
 		"type":          string(m.Type),
@@ -1448,6 +1522,7 @@ func memDict(m memory.Memory) map[string]any {
 		"created_at":    m.CreatedAt,
 		"last_accessed": m.LastAccessed,
 		"access_count":  m.AccessCount,
+		"utility":       math.Round(m.Utility()*1e4) / 1e4,
 		"polarity":      m.Polarity,
 		"links":         links,
 		"superseded_by": superseded,
@@ -1464,6 +1539,12 @@ func memDict(m memory.Memory) map[string]any {
 		"valid_until": m.ValidUntil,
 		"entities":    m.Entities,
 	}
+	// Whose it is; the levels that are set, so an unscoped memory reads as
+	// it always did.
+	for k, v := range m.Scope().AsMap() {
+		out[k] = v
+	}
+	return out
 }
 
 func conflictPayload(cs []memory.Conflict) map[string]any {
@@ -1535,6 +1616,9 @@ func readBody(r *http.Request) (map[string]any, error) {
 	obj, ok := data.(map[string]any)
 	if !ok {
 		return nil, errStatus(400, "JSON body must be an object")
+	}
+	if err := brokenText(raw); err != nil {
+		return nil, err
 	}
 	return obj, nil
 }
@@ -1617,7 +1701,7 @@ func bodyInt(b map[string]any, key string, def int) int {
 	case json.Number:
 		f, _ = v.Float64()
 	case string:
-		n, err := strconv.Atoi(v)
+		n, err := atoi(v)
 		if err != nil {
 			panic(errStatus(400, "%s: not a valid integer", key))
 		}
@@ -1628,7 +1712,7 @@ func bodyInt(b map[string]any, key string, def int) int {
 	if f != math.Trunc(f) {
 		panic(errStatus(400, "%s: not a valid integer", key))
 	}
-	return int(f)
+	return wholeNumber(f)
 }
 
 // parseBool reads a boolean written as text. Anything unknown is an error, not
@@ -1744,7 +1828,7 @@ func qsInt(r *http.Request, key string, def int) int {
 	if v == "" {
 		return def
 	}
-	n, err := strconv.Atoi(v)
+	n, err := atoi(v)
 	if err != nil {
 		panic(errStatus(400, "'%s' is not a valid integer", v))
 	}

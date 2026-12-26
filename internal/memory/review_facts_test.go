@@ -129,9 +129,16 @@ func TestNonFiniteNumbersAreNotStored(t *testing.T) {
 	ctx, s := context.Background(), newJournaledMemStore(t)
 	nan, inf := math.NaN(), math.Inf(1)
 	imp := float32(nan)
-	m, _, _, err := s.Remember(ctx, "alpha", RememberOpts{Importance: &imp})
-	if err != nil || m.Importance != 0 {
-		t.Errorf("importance = %v, %v", m.Importance, err)
+	// Refused, as upstream's unit() does, rather than stored as 0.
+	if _, _, _, err := s.Remember(ctx, "alpha", RememberOpts{Importance: &imp}); !IsValidationError(err) {
+		t.Errorf("importance: err = %v", err)
+	}
+	m, _, _, err := s.Remember(ctx, "alpha", RememberOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Edit(ctx, m.ID, EditOpts{Importance: &imp}); !IsValidationError(err) {
+		t.Errorf("edit importance: err = %v", err)
 	}
 	for name, o := range map[string]RememberOpts{"ttl NaN": {TTLSeconds: &nan}, "ttl Inf": {TTLSeconds: &inf},
 		"expiry": {ExpiresAt: &nan}, "from": {ValidFrom: &nan}, "until": {ValidUntil: &inf}} {

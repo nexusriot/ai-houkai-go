@@ -7,6 +7,7 @@
 package timeparse
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -62,11 +63,13 @@ func ParseAt(value string, now time.Time) (float64, bool, error) {
 	if m := relRE.FindStringSubmatch(text); m != nil {
 		amount, _ := strconv.ParseFloat(m[1], 64)
 		unit := strings.ToLower(m[2])
-		return float64(now.Unix()) - amount*relSeconds[unit], true, nil
+		return moment(float64(now.Unix())-amount*relSeconds[unit], text)
 	}
 
-	if n, perr := strconv.ParseFloat(text, 64); perr == nil && !math.IsNaN(n) && !math.IsInf(n, 0) {
-		return n, true, nil
+	// An out-of-range number ("1e999") parses to an infinity with an error;
+	// it is still a number, and not a moment.
+	if n, perr := strconv.ParseFloat(text, 64); perr == nil || errors.Is(perr, strconv.ErrRange) {
+		return moment(n, text)
 	}
 
 	iso := text
@@ -86,4 +89,13 @@ func ParseAt(value string, now time.Time) (float64, bool, error) {
 	return 0, false, fmt.Errorf(
 		"invalid timestamp %q: expected epoch seconds, an ISO-8601 "+
 			"date/datetime, or a relative span like '7d'", text)
+}
+
+// moment is ts unless it is NaN or an infinity, which no clock ever shows and
+// which would pass every range check that follows.
+func moment(ts float64, text string) (float64, bool, error) {
+	if math.IsNaN(ts) || math.IsInf(ts, 0) {
+		return 0, false, fmt.Errorf("invalid timestamp: %q is not a moment in time", text)
+	}
+	return ts, true, nil
 }

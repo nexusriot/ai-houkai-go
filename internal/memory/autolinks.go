@@ -47,7 +47,8 @@ type LinkProposal struct {
 	Src            string   `json:"src"`
 	Dst            string   `json:"dst"`
 	Weight         float64  `json:"weight"`
-	SharedEntities []string `json:"shared_entities"`
+	SharedEntities []string `json:"shared_entities,omitempty"`
+	Count          int      `json:"count,omitempty"` // co-recall plans: times seen together
 	PreviewSrc     string   `json:"preview_src"`
 	PreviewDst     string   `json:"preview_dst"`
 }
@@ -57,7 +58,8 @@ type LinkProposal struct {
 type LinkPlan struct {
 	V           int            `json:"v"`
 	Kind        string         `json:"kind"`
-	Fingerprint string         `json:"fingerprint"`
+	Fingerprint string         `json:"fingerprint,omitempty"`
+	Recalls     *int           `json:"recalls,omitempty"` // co-recall plans: recalls counted
 	Links       []LinkProposal `json:"links"`
 }
 
@@ -67,6 +69,10 @@ type AutolinkEdge struct {
 	Dst    string   `json:"dst"`
 	At     float64  `json:"at"`
 	Shared []string `json:"shared"`
+	// Origin is "corecall" for a link made from use (corecall.go), which rests
+	// on no names; Count is how often its ends had been recalled together.
+	Origin string `json:"origin,omitempty"`
+	Count  int    `json:"count,omitempty"`
 }
 
 type linkPair [2]string
@@ -339,7 +345,7 @@ func (s *MemoryStore) ApplyAutolinks(ctx context.Context, plan LinkPlan, force b
 			}
 		}
 		sort.Strings(shared)
-		todo = append(todo, AutolinkEdge{l.Src, l.Dst, nowFloat(), shared})
+		todo = append(todo, AutolinkEdge{Src: l.Src, Dst: l.Dst, At: nowFloat(), Shared: shared})
 	}
 	made, err := s.rewriteAutolinks(ctx, mems, todo, "link")
 	edges, applied = append(edges, made...), len(made)
@@ -375,6 +381,11 @@ func (s *MemoryStore) rewriteAutolinks(ctx context.Context, mems map[string]Memo
 		// Only the links, so as not to revert another process's change.
 		patches[i] = vector.MetadataPatch{ID: id, Meta: map[string]string{"links": MemoryToMetadata(m)["links"]}}
 	}
+	ctx, unlock, err := s.whole(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	n, err := s.backend.UpdateMetadataMany(ctx, patches)
 	var done []AutolinkEdge
 	for _, id := range order[:n] {
@@ -425,7 +436,8 @@ type AutolinkPrune struct {
 }
 
 // PruneAutolinks finds applied links whose shared names are gone from either
-// end, and removes them with apply. A link made by hand is never touched.
+// end, and removes them with apply. A link made by hand is never touched, and
+// neither is one made from co-recall (see PruneCorecallLinks).
 func (s *MemoryStore) PruneAutolinks(ctx context.Context, apply bool) (AutolinkPrune, error) {
 	out := AutolinkPrune{Stale: []AutolinkEdge{}}
 	mems, keys, err := s.autolinkNodes(ctx)
@@ -438,7 +450,7 @@ func (s *MemoryStore) PruneAutolinks(ctx context.Context, apply bool) (AutolinkP
 	}
 	kept := []AutolinkEdge{}
 	for _, e := range edges {
-		holds := false
+		holds := e.Origin == corecallOrigin
 		for _, k := range e.Shared {
 			holds = holds || (keys[e.Src][k] && keys[e.Dst][k])
 		}

@@ -205,6 +205,7 @@ self-contained edit that needs no history.
 | You learn something about the codebase | ` + "`" + `remember` + "`" + ` with ` + "`" + `type="semantic"` + "`" + ` |
 | A stored fact has a typo or is imprecise | ` + "`" + `edit` + "`" + ` it in place |
 | A stored fact has changed, or the user corrects it | ` + "`" + `remember` + "`" + ` the new one, then ` + "`" + `supersede` + "`" + ` the old one with it — not ` + "`" + `forget` + "`" + ` |
+| You answered from recalled memories | ` + "`" + `feedback` + "`" + `: ` + "`" + `helpful` + "`" + ` for the ones that helped, ` + "`" + `wrong` + "`" + ` for any that were not so |
 | A value replaces an earlier one: an owner, a status, a location | ` + "`" + `fact_assert` + "`" + `, which ends the old value itself |
 `
 

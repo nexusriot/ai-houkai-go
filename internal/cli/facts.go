@@ -214,14 +214,19 @@ func newFactNormalizeCmd() *cobra.Command {
 }
 
 func newLinksCmd() *cobra.Command {
-	cmd := &cobra.Command{Use: "links", Short: "Suggest and apply links between memories that share names"}
+	cmd := &cobra.Command{Use: "links", Short: "Suggest and apply links between memories that share names, " +
+		"or that are recalled together"}
 	var out string
-	var maxLinks, maxPerMemory int
+	var maxLinks, maxPerMemory, minCount int
+	var corecall bool
 	suggest := &cobra.Command{
 		Use:   "suggest",
 		Short: "Show which memories would be linked, strongest first",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if corecall {
+				return suggestCorecallLinks(cmd, minCount, maxLinks, maxPerMemory, out)
+			}
 			p, err := storeFromCtx(cmd.Context()).PlanAutolinks(cmd.Context(), maxLinks, maxPerMemory)
 			if err != nil {
 				return err
@@ -243,6 +248,8 @@ func newLinksCmd() *cobra.Command {
 	suggest.Flags().StringVar(&out, "out", "", "Write the plan here")
 	suggest.Flags().IntVar(&maxLinks, "max-links", memory.AutolinkMaxLinks, "Most links to propose")
 	suggest.Flags().IntVar(&maxPerMemory, "max-per-memory", memory.AutolinkMaxPerMemory, "Most links for one memory")
+	suggest.Flags().BoolVar(&corecall, "corecall", false, "Propose from use: memories that recalls returned together")
+	suggest.Flags().IntVar(&minCount, "min-count", memory.CorecallMinCount, "With --corecall: times seen together")
 
 	var force bool
 	apply := &cobra.Command{
@@ -254,7 +261,7 @@ func newLinksCmd() *cobra.Command {
 			if err := readPlan(args[0], &p); err != nil {
 				return err
 			}
-			applied, skipped, err := storeFromCtx(cmd.Context()).ApplyAutolinks(cmd.Context(), p, force)
+			applied, skipped, err := storeFromCtx(cmd.Context()).ApplyLinkPlan(cmd.Context(), p, force)
 			if err != nil {
 				return err
 			}
@@ -264,18 +271,26 @@ func newLinksCmd() *cobra.Command {
 	}
 	apply.Flags().BoolVar(&force, "force", false, "Apply although the store changed")
 
-	var really bool
+	var really, pruneCorecall bool
 	prune := &cobra.Command{
 		Use:   "prune-auto",
 		Short: "Remove applied links whose shared names are gone; your own links stay",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			res, err := storeFromCtx(cmd.Context()).PruneAutolinks(cmd.Context(), really)
+			prune := storeFromCtx(cmd.Context()).PruneAutolinks
+			if pruneCorecall {
+				prune = storeFromCtx(cmd.Context()).PruneCorecallLinks
+			}
+			res, err := prune(cmd.Context(), really)
 			if err != nil {
 				return err
 			}
 			for _, e := range res.Stale {
-				fmt.Printf("%s → %s  (%s)\n", fmtID(e.Src), fmtID(e.Dst), strings.Join(e.Shared, ", "))
+				why := strings.Join(e.Shared, ", ")
+				if pruneCorecall {
+					why = fmt.Sprintf("recalled together %dx", e.Count)
+				}
+				fmt.Printf("%s → %s  (%s)\n", fmtID(e.Src), fmtID(e.Dst), why)
 			}
 			if really {
 				fmt.Printf("Unlinked %d pair(s).\n", res.Removed)
@@ -286,6 +301,7 @@ func newLinksCmd() *cobra.Command {
 		},
 	}
 	prune.Flags().BoolVar(&really, "apply", false, "Really unlink (default: dry run)")
+	prune.Flags().BoolVar(&pruneCorecall, "corecall", false, "Remove the links made from co-recall instead, all of them")
 	cmd.AddCommand(suggest, apply, prune)
 	return cmd
 }

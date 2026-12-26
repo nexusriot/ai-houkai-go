@@ -186,7 +186,6 @@ func newInstallCmd() *cobra.Command {
 
 func newInstallClaudeCodeCmd() *cobra.Command {
 	var f installFlags
-	var hooks, removeHooks bool
 	cmd := newInstallClientCmd(installClient{
 		use:         "claude-code",
 		short:       "Register ai-houkai-mcp with Claude Code (~/.claude.json, or ./.mcp.json with --project)",
@@ -197,67 +196,131 @@ func newInstallClaudeCodeCmd() *cobra.Command {
 		},
 		afterInstall: func() { fmt.Println(installer.ClaudeMDSnippet()) },
 	}, &f)
+	addHooks(cmd, &f, clientHooks{
+		file:        "settings.json",
+		projectPath: installer.ClaudeProjectSettingsPath,
+		newInstaller: func() (hookInstaller, hookTarget) {
+			i := installer.DefaultInstaller()
+			return &i, hookTarget{&i.MemoryPath, &i.Collection, &i.HookBinaryPath, &i.HooksPath}
+		},
+		installed: func() {
+			fmt.Println("takes effect in the next Claude Code session")
+			fmt.Println(installer.ClaudeMDHooksSnippet())
+		},
+	})
+	return cmd
+}
 
+// hookInstaller is the slice of each installer that --hooks drives.
+type hookInstaller interface {
+	InstallHooks() (string, error)
+	RemoveHooks() (bool, error)
+	PrintHooks()
+	VerifyHooks() installer.HookStatus
+}
+
+// hookTarget is the fields of an installer that matter to its hooks. They
+// live in a file of their own, not the one the MCP server is registered in.
+type hookTarget struct {
+	memoryPath *string
+	collection *string
+	binaryPath *string // ai-houkai-hook
+	hooksPath  *string
+}
+
+// clientHooks is what differs between the clients' --hooks.
+type clientHooks struct {
+	// file is what the hooks are written to, for the help text.
+	file        string
+	projectPath string
+	// ownFlag says that --hooks-path names the file. Without it --settings
+	// does, as it always has for Claude Code.
+	ownFlag      bool
+	newInstaller func() (hookInstaller, hookTarget)
+	// snippetFlag prints snippet, the memory guide for a client whose
+	// sessions are saved for it, when given together with --hooks.
+	snippetFlag, snippetHead, snippet string
+	// installed says when the hooks take effect.
+	installed func()
+}
+
+// addHooks gives a client's install command its session hooks: --hooks and
+// --remove-hooks, with --verify and --print keeping their meaning (look, do
+// not write).
+func addHooks(cmd *cobra.Command, f *installFlags, h clientHooks) {
+	var hooks, removeHooks bool
+	var hooksPath string
+	build := func(g *installFlags, path, storePath string) (hookInstaller, string, error) {
+		inst, t := h.newInstaller()
+		var err error
+		if *t.memoryPath, err = g.storeFor(storePath); err != nil {
+			return nil, "", err
+		}
+		if g.collection != "" {
+			*t.collection = g.collection
+		}
+		if g.project {
+			*t.hooksPath = h.projectPath
+		}
+		if path != "" {
+			*t.hooksPath = path
+		}
+		if g.binaryPath != "" {
+			*t.binaryPath, err = absCommand(g.binaryPath)
+		}
+		return inst, *t.hooksPath, err
+	}
 	register := cmd.RunE
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
+		storePath := cfgFromCtx(cmd.Context()).StorePath
+		path := hooksPath
 		if hooks || removeHooks {
-			return runHooks(&f, cfgFromCtx(cmd.Context()).StorePath, removeHooks)
+			if !h.ownFlag {
+				path = f.settingsPath
+			}
+			if _, err := installer.ProfileEnvFor(f.profile); err != nil {
+				return err
+			}
+			inst, path, err := build(f, path, storePath)
+			if err != nil {
+				return err
+			}
+			if h.snippetFlag != "" && hooks {
+				if want, _ := cmd.Flags().GetBool(h.snippetFlag); want {
+					fmt.Printf("%s\n\n%s\n\n", h.snippetHead, h.snippet)
+				}
+			}
+			return runHooks(inst, path, f, removeHooks, h.installed)
 		}
 		err := register(cmd, args)
 		if f.verify {
-			// Optional, so it is reported without failing the check. --settings
-			// names the MCP config here, not the hooks' settings.json.
-			g := f
-			g.settingsPath, g.binaryPath = "", ""
-			if inst, herr := hookInstaller(&g, cfgFromCtx(cmd.Context()).StorePath); herr == nil {
+			// Optional, so it is reported without failing the check.
+			// --settings and --binary name the MCP side here.
+			g := *f
+			g.binaryPath = ""
+			if inst, _, herr := build(&g, path, storePath); herr == nil {
 				printHookStatus(inst.VerifyHooks())
 			}
 		}
 		return err
 	}
+	where := "--settings then names " + h.file
+	if h.ownFlag {
+		where = "--hooks-path names the file"
+		cmd.Flags().StringVar(&hooksPath, "hooks-path", "",
+			"File for the hooks (default: the client's own "+h.file+", or the project's with --project)")
+	}
 	cmd.Flags().BoolVar(&hooks, "hooks", false,
 		"Instead of the MCP server, install session hooks: save checkpoints and show remembered context at session start "+
-			"(--settings then names settings.json, --binary ai-houkai-hook)")
+			"("+where+", --binary ai-houkai-hook)")
 	cmd.Flags().BoolVar(&removeHooks, "remove-hooks", false, "Remove those hooks and nothing else")
 	for _, other := range []string{"hooks", "verify", "print"} {
 		cmd.MarkFlagsMutuallyExclusive("remove-hooks", other)
 	}
-	return cmd
 }
 
-// hookInstaller overlays the flags that matter to the hooks. They live in
-// settings.json, a different file from the MCP registration.
-func hookInstaller(f *installFlags, storePath string) (installer.ClaudeCodeInstaller, error) {
-	i := installer.DefaultInstaller()
-	var err error
-	if i.MemoryPath, err = f.storeFor(storePath); err != nil {
-		return i, err
-	}
-	if f.collection != "" {
-		i.Collection = f.collection
-	}
-	if f.project {
-		i.HooksPath = installer.ClaudeProjectSettingsPath
-	}
-	if f.settingsPath != "" {
-		i.HooksPath = f.settingsPath
-	}
-	if f.binaryPath != "" {
-		i.HookBinaryPath, err = absCommand(f.binaryPath)
-	}
-	return i, err
-}
-
-// runHooks is the --hooks / --remove-hooks side of `install claude-code`.
-// --verify and --print keep their meaning: look, do not write.
-func runHooks(f *installFlags, storePath string, remove bool) error {
-	if _, err := installer.ProfileEnvFor(f.profile); err != nil {
-		return err
-	}
-	inst, err := hookInstaller(f, storePath)
-	if err != nil {
-		return err
-	}
+// runHooks is the --hooks / --remove-hooks side of an install command.
+func runHooks(inst hookInstaller, path string, f *installFlags, remove bool, installed func()) error {
 	switch {
 	case remove:
 		removed, err := inst.RemoveHooks()
@@ -265,9 +328,9 @@ func runHooks(f *installFlags, storePath string, remove bool) error {
 			return err
 		}
 		if removed {
-			fmt.Printf("hooks removed from %s\n", inst.HooksPath)
+			fmt.Printf("hooks removed from %s\n", path)
 		} else {
-			fmt.Printf("no AI-Houkai hooks in %s\n", inst.HooksPath)
+			fmt.Printf("no AI-Houkai hooks in %s\n", path)
 		}
 		return nil
 	case f.verify:
@@ -286,8 +349,7 @@ func runHooks(f *installFlags, storePath string, remove bool) error {
 		return err
 	}
 	fmt.Printf("hooks written: %s\n", path)
-	fmt.Println("takes effect in the next Claude Code session")
-	fmt.Println(installer.ClaudeMDHooksSnippet())
+	installed()
 	return nil
 }
 
@@ -300,24 +362,35 @@ func printHookStatus(st installer.HookStatus) {
 		fmt.Println("  info hooks not installed (optional): --hooks")
 		return
 	}
-	level, missing := "ok  ", ""
-	if len(st.Missing) > 0 {
-		level = "warn"
-		missing = fmt.Sprintf(" (missing %s)", strings.Join(st.Missing, ", "))
+	switch {
+	case st.Plugin && st.Stale:
+		fmt.Printf("  warn %s is from another version or for another store — rerun --hooks\n", st.Path)
+	case st.Plugin:
+		fmt.Printf("  ok   plugin installed: %s\n", st.Path)
+	default:
+		level, missing := "ok  ", ""
+		if len(st.Missing) > 0 {
+			level = "warn"
+			missing = fmt.Sprintf(" (missing %s)", strings.Join(st.Missing, ", "))
+		}
+		fmt.Printf("  %s hooks registered in %s: %s%s\n",
+			level, st.Path, strings.Join(st.Installed, ", "), missing)
 	}
-	fmt.Printf("  %s hooks registered in %s: %s%s\n",
-		level, st.Path, strings.Join(st.Installed, ", "), missing)
 	if st.BinaryFound {
 		fmt.Printf("  ok   %s found\n", installer.HookBinary)
 	} else {
 		fmt.Printf("  warn %s is not on PATH\n", installer.HookBinary)
 	}
+	for _, note := range st.Notes {
+		fmt.Printf("  %s\n", note)
+	}
 }
 
 func newInstallCursorCmd() *cobra.Command {
-	return newInstallClientCmd(installClient{
+	var f installFlags
+	cmd := newInstallClientCmd(installClient{
 		use:         "cursor",
-		short:       "Register ai-houkai-mcp in Cursor's mcp.json",
+		short:       "Register ai-houkai-mcp in Cursor's mcp.json, or session hooks in its hooks.json",
 		projectPath: installer.CursorProjectConfigPath,
 		newInstaller: func() (clientInstaller, target) {
 			i := installer.DefaultCursorInstaller()
@@ -331,13 +404,28 @@ func newInstallCursorCmd() *cobra.Command {
 			fmt.Println("Reload Cursor, then check Settings → MCP.")
 			fmt.Println("Tip: `houkai install cursor --rule` prints a .cursor/rules memory-usage snippet.")
 		},
-	}, &installFlags{})
+	}, &f)
+	addHooks(cmd, &f, clientHooks{
+		file:        "hooks.json",
+		projectPath: installer.CursorProjectHooksPath,
+		ownFlag:     true,
+		newInstaller: func() (hookInstaller, hookTarget) {
+			i := installer.DefaultCursorInstaller()
+			return &i, hookTarget{&i.MemoryPath, &i.Collection, &i.HookBinaryPath, &i.HooksPath}
+		},
+		snippetFlag: "rule",
+		snippetHead: ".cursor/rules/ai-houkai-memory.mdc",
+		snippet:     installer.CursorRuleHooksSnippet,
+		installed:   func() { fmt.Println("takes effect when Cursor is restarted") },
+	})
+	return cmd
 }
 
 func newInstallOpenCodeCmd() *cobra.Command {
-	return newInstallClientCmd(installClient{
+	var f installFlags
+	cmd := newInstallClientCmd(installClient{
 		use:         "opencode",
-		short:       "Register ai-houkai-mcp in OpenCode's opencode.json",
+		short:       "Register ai-houkai-mcp in OpenCode's opencode.json, or session hooks as a plugin",
 		projectPath: installer.OpenCodeProjectConfigPath,
 		newInstaller: func() (clientInstaller, target) {
 			i := installer.DefaultOpenCodeInstaller()
@@ -351,7 +439,21 @@ func newInstallOpenCodeCmd() *cobra.Command {
 			fmt.Println("Restart OpenCode to load the memory tools.")
 			fmt.Println("Tip: `houkai install opencode --agents` prints an AGENTS.md memory-usage snippet.")
 		},
-	}, &installFlags{})
+	}, &f)
+	addHooks(cmd, &f, clientHooks{
+		file:        "plugins/ai-houkai.js",
+		projectPath: installer.OpenCodeProjectHooksPath,
+		ownFlag:     true,
+		newInstaller: func() (hookInstaller, hookTarget) {
+			i := installer.DefaultOpenCodeInstaller()
+			return &i, hookTarget{&i.MemoryPath, &i.Collection, &i.HookBinaryPath, &i.HooksPath}
+		},
+		snippetFlag: "agents",
+		snippetHead: "AGENTS.md snippet",
+		snippet:     installer.OpenCodeAgentsHooksSnippet,
+		installed:   func() { fmt.Println("takes effect when OpenCode is restarted") },
+	})
+	return cmd
 }
 
 // verifyInstall reports the smoke-test result for an installer target.

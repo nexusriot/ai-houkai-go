@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"sync"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -24,6 +25,13 @@ type options struct {
 	profile   string
 	lock      sync.Locker
 	afterCall func(context.Context)
+	// hooks is the one set of protocol hooks the server runs; what is offered
+	// beside tools adds its own to it.
+	hooks *server.Hooks
+	// notifyInterval is the time between looks at the change feed when it
+	// was given rather than left to the environment.
+	notifyInterval *time.Duration
+	notifierInto   **notifier
 }
 
 // Option configures New.
@@ -42,8 +50,16 @@ func withAfterCall(fn func(context.Context)) Option { return func(o *options) { 
 // Serve runs the MCP server over stdio until the client leaves. It also files
 // what client hooks queue, and keeps the wake-up snapshot current.
 func Serve(store *memory.MemoryStore, path, collection, profile string, cfg hooks.Config) error {
+	interval, err := NotifyIntervalFromEnv()
+	if err != nil {
+		return err
+	}
 	var lock sync.Mutex
+	var told *notifier
+	// Runs last: the watcher has ended by the time the caller closes the store.
+	defer func() { told.Close() }()
 	s := New(store, path, collection, WithProfile(profile), WithStoreLock(&lock),
+		WithNotifyInterval(interval), notifierInto(&told),
 		withAfterCall(func(ctx context.Context) {
 			if err := drain.KeepSnapshot(ctx, store, func() int { return cfg.WakeupTokenBudget }); err != nil {
 				log.Printf("ai-houkai: could not refresh the wake-up snapshot: %v", err)

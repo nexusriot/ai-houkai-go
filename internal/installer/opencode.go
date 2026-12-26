@@ -27,6 +27,10 @@ const OpenCodeConfigSchemaURL = "https://opencode.ai/config.json"
 // project/global instructions from AGENTS.md.
 const OpenCodeAgentsSnippet = "## Memory (AI-Houkai MCP)\n\n" + MemoryGuide
 
+// OpenCodeAgentsHooksSnippet is OpenCodeAgentsSnippet for an OpenCode whose
+// plugin saves the session by itself.
+const OpenCodeAgentsHooksSnippet = "## Memory (AI-Houkai MCP)\n\n" + MemoryGuideHooks
+
 // OpenCodeInstaller registers the AI-Houkai MCP server with OpenCode.
 type OpenCodeInstaller struct {
 	MemoryPath   string
@@ -35,6 +39,10 @@ type OpenCodeInstaller struct {
 	ServerName   string
 	BinaryPath   string // path to ai-houkai-mcp; defaults to ResolveMCPCommand()
 	ExtraEnv     map[string]string
+	// HooksPath is the plugin file that stands in for lifecycle hooks.
+	HooksPath string
+	// HookBinaryPath is the path to ai-houkai-hook; defaults to ResolveHookCommand().
+	HookBinaryPath string
 }
 
 // DefaultOpenCodeInstaller targets the global ~/.config/opencode/opencode.json.
@@ -45,6 +53,7 @@ func DefaultOpenCodeInstaller() OpenCodeInstaller {
 		Collection:   "opencode",
 		SettingsPath: filepath.Join(home, ".config", "opencode", "opencode.json"),
 		ServerName:   "ai-houkai",
+		HooksPath:    filepath.Join(home, ".config", "opencode", "plugins", "ai-houkai.js"),
 	}
 }
 

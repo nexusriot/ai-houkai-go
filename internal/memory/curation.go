@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -99,6 +100,11 @@ func (s *MemoryStore) Merge(ctx context.Context, targetID, otherID, separator st
 		return Memory{}, err
 	}
 	ctx = context.WithoutCancel(ctx)
+	ctx, done, err := s.whole(ctx)
+	if err != nil {
+		return Memory{}, err
+	}
+	defer done()
 	target, err := s.GetByID(ctx, targetID)
 	if err != nil {
 		return Memory{}, fmt.Errorf("target: %w", err)
@@ -180,7 +186,7 @@ func (s *MemoryStore) Merge(ctx context.Context, targetID, otherID, separator st
 	s.journalEntry("edit", target.ID, before.ToDict(), target.ToDict(),
 		map[string]any{"merged_from": other.ID})
 
-	if err := s.repointIncoming(ctx, other.ID, target.ID); err != nil {
+	if err := s.repointIncoming(ctx, other, target.ID); err != nil {
 		return Memory{}, err
 	}
 	// Rows other superseded are now superseded by the merged memory (which
@@ -202,8 +208,22 @@ func (s *MemoryStore) Merge(ctx context.Context, targetID, otherID, separator st
 // Unlink+Link: that path re-validates the rel vocabulary (rejecting a legacy
 // custom rel outright) and costs two journal entries per edge. A pre-existing
 // newDst → oldDst edge is dropped rather than turned into a self-loop.
-func (s *MemoryStore) repointIncoming(ctx context.Context, oldDst, newDst string) error {
-	all, err := s.allMemories(ctx)
+func (s *MemoryStore) repointIncoming(ctx context.Context, old Memory, newDst string) error {
+	oldDst := old.ID
+	// Who points at it is on its row; without an index, one scan says.
+	in, err := s.incoming(ctx)
+	if err != nil {
+		return err
+	}
+	pointing, err := in.of(ctx, oldDst, &old)
+	if err != nil {
+		return err
+	}
+	srcs := make([]string, 0, len(pointing))
+	for _, e := range pointing {
+		srcs = append(srcs, e.Src)
+	}
+	all, err := s.GetMany(ctx, srcs)
 	if err != nil {
 		return err
 	}
@@ -425,32 +445,137 @@ func (s *MemoryStore) FindPath(ctx context.Context, fromID, toID string, maxDept
 	if maxDepth <= 0 {
 		maxDepth = 6
 	}
-
-	adjacency, err := s.undirectedAdjacency(ctx)
+	// Searched from both ends, one read per step. A collection that has no
+	// index of incoming links yet is scanned once (see LinksReindex).
+	in, err := s.incoming(ctx)
 	if err != nil {
 		return nil, err
 	}
-	queue := [][]PathHop{{{ID: from.ID}}}
-	visited := map[string]bool{from.ID: true}
-	for len(queue) > 0 {
-		path := queue[0]
-		queue = queue[1:]
-		if len(path) > maxDepth {
-			break
+	sides := [2]*pathSide{newPathSide(from), newPathSide(to)}
+	for sides[0].depth+sides[1].depth < maxDepth && len(sides[0].frontier) > 0 && len(sides[1].frontier) > 0 {
+		side, other := sides[0], sides[1]
+		if len(other.frontier) < len(side.frontier) {
+			side, other = other, side
 		}
-		for _, edge := range adjacency[path[len(path)-1].ID] {
-			if visited[edge.ID] {
+		reached, err := side.step(ctx, s, in)
+		if err != nil {
+			return nil, err
+		}
+		middle := ""
+		for _, id := range reached {
+			at, met := other.steps[id]
+			if !met {
 				continue
 			}
-			extended := append(append([]PathHop(nil), path...), edge)
-			if edge.ID == to.ID {
-				return extended, nil
+			if best := other.steps[middle]; middle == "" || at.depth < best.depth ||
+				at.depth == best.depth && id < middle {
+				middle = id
 			}
-			visited[edge.ID] = true
-			queue = append(queue, extended)
+		}
+		if middle != "" {
+			return append(sides[0].pathFromStart(middle), sides[1].pathToStart(middle)...), nil
 		}
 	}
 	return nil, nil
+}
+
+// pathSide is one end of a search for a path between two memories.
+type pathSide struct {
+	depth    int
+	frontier []string
+	rows     map[string]Memory
+	// steps says how each memory was reached: its neighbour towards the end
+	// the side started from, the rel between them, and how far it is.
+	steps map[string]pathStep
+	// gone are link targets that no longer exist: a path does not lead
+	// through a memory that was deleted.
+	gone map[string]bool
+}
+
+type pathStep struct {
+	prev, rel string
+	depth     int
+}
+
+func newPathSide(start Memory) *pathSide {
+	return &pathSide{frontier: []string{start.ID}, rows: map[string]Memory{start.ID: start},
+		steps: map[string]pathStep{start.ID: {}}, gone: map[string]bool{}}
+}
+
+// step moves one hop outwards and returns what was newly reached.
+func (p *pathSide) step(ctx context.Context, s *MemoryStore, in *incomingLinks) ([]string, error) {
+	p.depth++
+	var found []PathHop // the memory reached, and the rel that led to it
+	via := map[string]string{}
+	for _, mid := range p.frontier {
+		mem := p.rows[mid]
+		edges := make([]PathHop, 0, len(mem.Links))
+		for _, l := range mem.Links {
+			edges = append(edges, PathHop{ID: l.To, Rel: l.Rel})
+		}
+		from, err := in.of(ctx, mid, &mem)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range from {
+			edges = append(edges, PathHop{ID: e.Src, Rel: e.Rel})
+		}
+		sort.Slice(edges, func(i, j int) bool {
+			if edges[i].ID != edges[j].ID {
+				return edges[i].ID < edges[j].ID
+			}
+			return edges[i].Rel < edges[j].Rel
+		})
+		for _, e := range edges {
+			if _, seen := p.steps[e.ID]; seen || p.gone[e.ID] {
+				continue
+			}
+			if _, queued := via[e.ID]; !queued {
+				via[e.ID] = mid
+				found = append(found, e)
+			}
+		}
+	}
+	ids := make([]string, len(found))
+	for i, e := range found {
+		ids[i] = e.ID
+	}
+	// Only the rows of the new frontier are kept.
+	rows := map[string]Memory{}
+	if err := s.load(ctx, rows, ids); err != nil {
+		return nil, err
+	}
+	p.rows, p.frontier = rows, p.frontier[:0]
+	for _, e := range found {
+		if _, ok := rows[e.ID]; !ok {
+			p.gone[e.ID] = true
+			continue
+		}
+		p.steps[e.ID] = pathStep{prev: via[e.ID], rel: e.Rel, depth: p.depth}
+		p.frontier = append(p.frontier, e.ID)
+	}
+	return p.frontier, nil
+}
+
+func (p *pathSide) pathFromStart(id string) []PathHop {
+	var path []PathHop
+	for id != "" {
+		step := p.steps[id]
+		path = append(path, PathHop{ID: id, Rel: step.rel})
+		id = step.prev
+	}
+	slices.Reverse(path)
+	return path
+}
+
+// pathToStart is the rest of the way from id, which itself is left out.
+func (p *pathSide) pathToStart(id string) []PathHop {
+	var path []PathHop
+	for step := p.steps[id]; step.prev != ""; step = p.steps[id] {
+		path = append(path, PathHop{ID: step.prev, Rel: step.rel})
+		id = step.prev
+	}
+	return path
 }
 
 // PathTexts are the texts of a path's memories by id; a missing one has none.
@@ -465,33 +590,6 @@ func (s *MemoryStore) PathTexts(ctx context.Context, hops []PathHop) (map[string
 		out[m.ID] = m.Text
 	}
 	return out, err
-}
-
-// undirectedAdjacency builds both-directions adjacency from one pass over the
-// link graph — one scan, not one per hop.
-func (s *MemoryStore) undirectedAdjacency(ctx context.Context) (map[string][]PathHop, error) {
-	mems, err := s.ListRecentPage(ctx, ListRecentOpts{
-		IncludeSuperseded: true, IncludeExpired: true,
-	})
-	if err != nil {
-		return nil, err
-	}
-	adjacency := map[string][]PathHop{}
-	for _, m := range mems {
-		for _, l := range m.Links {
-			adjacency[m.ID] = append(adjacency[m.ID], PathHop{ID: l.To, Rel: l.Rel})
-			adjacency[l.To] = append(adjacency[l.To], PathHop{ID: m.ID, Rel: l.Rel})
-		}
-	}
-	for _, edges := range adjacency {
-		sort.Slice(edges, func(i, j int) bool {
-			if edges[i].ID != edges[j].ID {
-				return edges[i].ID < edges[j].ID
-			}
-			return edges[i].Rel < edges[j].Rel
-		})
-	}
-	return adjacency, nil
 }
 
 // TrashPath is where soft-deleted memories are parked.
@@ -514,10 +612,10 @@ func (s *MemoryStore) Trash(ctx context.Context, memoryID string) (bool, error) 
 }
 
 // trashVisible reports whether a trash entry belongs to this store's
-// collection. Legacy entries carry no collection tag and stay visible
-// everywhere — see TrashEntry.
+// collection and scope. Legacy entries carry no collection tag and stay
+// visible everywhere — see TrashEntry.
 func (s *MemoryStore) trashVisible(e TrashEntry) bool {
-	return e.Collection == "" || e.Collection == s.cfg.Collection
+	return (e.Collection == "" || e.Collection == s.cfg.Collection) && s.cfg.Scope.matchesRow(e.Memory)
 }
 
 // readTrash returns every entry in the shared trash file, all collections
@@ -621,6 +719,14 @@ func (s *MemoryStore) TrashRestore(ctx context.Context, memoryID string) (Memory
 	if err := s.refuseIfReadOnly(); err != nil {
 		return Memory{}, false, err
 	}
+	// The write lock first, then the trash lock, as everywhere: taken the
+	// other way round, this and a writer trashing a row wait for each other
+	// as soon as a backup stands between them.
+	ctx, done, err := s.whole(ctx)
+	if err != nil {
+		return Memory{}, false, err
+	}
+	defer done()
 	// The read-filter-rewrite below must be atomic against other stores
 	// sharing the trash file (one per collection, or another process) —
 	// unlocked, two concurrent mutations lose whichever rewrite lands first.
@@ -650,9 +756,12 @@ func (s *MemoryStore) TrashRestore(ctx context.Context, memoryID string) (Memory
 	}
 	mem := MemoryFromDict(entries[found].Memory)
 	mem.LastAccessed = nowFloat() // or decay would prune it again at once
-	if err := s.UpdateMemory(ctx, mem, true); err != nil {
+	// What comes back was here before: the cap is not asked again.
+	if err := s.UpdateMemory(waiveQuota(ctx), mem, true); err != nil {
 		return Memory{}, false, err
 	}
+	// Links that pointed at it stayed on their sources.
+	s.linksRestore(ctx, []string{mem.ID})
 	restore := s.AsActor("trash")
 	defer restore()
 	s.journalEntry("restore", mem.ID, nil, mem.ToDict(),
@@ -669,9 +778,19 @@ func (s *MemoryStore) TrashRestore(ctx context.Context, memoryID string) (Memory
 // operation that loses data. Other collections' entries in the shared trash
 // file are untouched.
 func (s *MemoryStore) TrashPurge(memoryID string) (int, error) {
+	return s.trashPurge(context.Background(), memoryID)
+}
+
+// trashPurge is TrashPurge for an operation that may hold the write lock.
+func (s *MemoryStore) trashPurge(ctx context.Context, memoryID string) (int, error) {
 	if err := s.refuseIfReadOnly(); err != nil {
 		return 0, err
 	}
+	_, done, err := s.whole(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer done()
 	unlock, err := s.lockTrash()
 	if err != nil {
 		return 0, err
@@ -715,6 +834,11 @@ func (s *MemoryStore) TrashPurgeExpired(ttlDays float64, now float64) (int, erro
 	if now == 0 {
 		now = nowFloat()
 	}
+	_, done, err := s.whole(context.Background())
+	if err != nil {
+		return 0, err
+	}
+	defer done()
 	unlock, err := s.lockTrash()
 	if err != nil {
 		return 0, err

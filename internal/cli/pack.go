@@ -12,11 +12,11 @@ import (
 
 func newPackCmd() *cobra.Command {
 	var budget, maxItems, compressMinGroup int
-	var memType, tag, mode, header, format, source, since, until string
+	var memType, tag, mode, header, format, source, since, until, asOf string
 	var minImp, compressThreshold float32
 	var inclSup, compress, includePinned bool
 	var minTrust, entity string
-	var sanitizeQuery, fence bool
+	var sanitizeQuery, fence, surfaceConflicts bool
 	var near int
 
 	cmd := &cobra.Command{
@@ -38,7 +38,11 @@ prompt); a one-line summary goes to stderr.`,
 			if err != nil {
 				return err
 			}
-			result, err := store.RecallPack(cmd.Context(), args[0], memory.PackOpts{
+			asOfTS, err := asOfMoment(asOf)
+			if err != nil {
+				return err
+			}
+			packOpts := memory.PackOpts{
 				TokenBudget:       budget,
 				Type:              memory.MemoryType(memType),
 				Tag:               tag,
@@ -59,10 +63,14 @@ prompt); a one-line summary goes to stderr.`,
 				Fence:             fence,
 				Entity:            entity,
 				Context:           near,
-			})
+				SurfaceConflicts:  surfaceConflicts,
+				AsOf:              asOfTS,
+			}
+			result, err := store.RecallPack(cmd.Context(), args[0], packOpts)
 			if err != nil {
 				return err
 			}
+			store.NotePacked(cmd.Context(), args[0], result, packOpts)
 
 			return printPack(result, format)
 		},
@@ -80,6 +88,8 @@ prompt); a one-line summary goes to stderr.`,
 	cmd.Flags().StringVar(&source, "source", "", "Filter by exact provenance string")
 	cmd.Flags().StringVar(&since, "since", "", "Only memories created at/after (ISO date, epoch, or '7d')")
 	cmd.Flags().StringVar(&until, "until", "", "Only memories created at/before (ISO date, epoch, or '7d')")
+	cmd.Flags().StringVar(&asOf, "as-of", "",
+		"Only memories that were true at this moment, by their validity window")
 	cmd.Flags().BoolVar(&includePinned, "include-pinned", false,
 		"Prepend pinned memories whether or not they match the query")
 	cmd.Flags().StringVar(&minTrust, "min-trust", "",
@@ -93,6 +103,8 @@ prompt); a one-line summary goes to stderr.`,
 		"Enclose the block in a content-derived tag marking it as recorded data")
 	cmd.Flags().StringVar(&entity, "entity", "", "Only memories that mention this name")
 	cmd.Flags().IntVar(&near, "context", 0, "Neighbouring chunks to show around an ingested hit")
+	cmd.Flags().BoolVar(&surfaceConflicts, "surface-conflicts", false,
+		"Say so in the block when two packed memories contradict each other")
 	return cmd
 }
 
@@ -139,6 +151,9 @@ func printPack(result memory.PackResult, format string) error {
 			}
 			payload["compressed_groups"] = groups
 		}
+		for k, v := range result.ConflictInfo() {
+			payload[k] = v
+		}
 		b, _ := json.MarshalIndent(payload, "", "  ")
 		fmt.Println(string(b))
 		return nil
@@ -181,6 +196,7 @@ one-line summary to stderr.`,
 			if err != nil {
 				return err
 			}
+			storeFromCtx(cmd.Context()).NotePackedTask(cmd.Context(), args[0], result, !o.NoTouch)
 			return printPack(result, format)
 		},
 	}

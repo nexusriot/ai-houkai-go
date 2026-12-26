@@ -23,6 +23,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/nexusriot/ai-houkai-go/internal/configfile"
+	"github.com/nexusriot/ai-houkai-go/internal/privacy"
+	"github.com/nexusriot/ai-houkai-go/internal/redact"
+	"github.com/nexusriot/ai-houkai-go/internal/sidecar"
 	"github.com/nexusriot/ai-houkai-go/internal/spool"
 	"github.com/nexusriot/ai-houkai-go/internal/transcripts"
 )
@@ -30,26 +33,28 @@ import (
 const (
 	logBytes   = 1024 * 1024
 	stdinBytes = 4 * 1024 * 1024
+	// stateDays is how long an idle session keeps its message count.
+	stateDays = 30
 )
 
-// spawnDrain is replaced in tests, which must not start a process.
-var spawnDrain = SpawnDrain
+// RedactPrompt is applied to what the user asked before the hook keeps it in
+// a state file or queues it in a checkpoint, so that neither holds what the
+// store would not. It must be cheap and give the same text when applied
+// twice. It removes secrets whatever the privacy tier is; for a store whose
+// tier is "redact" (see PrivacyMode) the event adds the PII scanner.
+var RedactPrompt = redact.Text
+
+// spawnDrain is replaced in tests, which must not start a process, and
+// saveCursor in those that need a save to fail.
+var (
+	spawnDrain = SpawnDrain
+	saveCursor = transcripts.SaveCursor
+)
 
 // answer is what the hook tells the client; the zero value says nothing.
 type answer struct {
 	message string // shown to the user
 	context string // given to the agent at the start of a session
-}
-
-func (a answer) String() string {
-	switch {
-	case a.message != "":
-		return `{"systemMessage": ` + quote(a.message) + `}`
-	case a.context != "":
-		return `{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ` +
-			quote(a.context) + `}}`
-	}
-	return "{}"
 }
 
 func quote(s string) string {
@@ -66,7 +71,20 @@ type event struct {
 	storePath  string
 	collection string
 	in         Input
+	h          harness
 	stateDir   string
+	// redactPII is set when the store's privacy tier is "redact".
+	redactPII bool
+}
+
+// private is a prompt as the store would keep it. The kinds are the default
+// ones, as in the Python port: a hook does not read pii_kinds.
+func (e *event) private(text string) string {
+	text = RedactPrompt(text)
+	if e.redactPII {
+		text, _ = privacy.Redact(text, nil)
+	}
+	return text
 }
 
 func hash(s string) string {
@@ -83,7 +101,39 @@ func (e *event) session() string {
 }
 
 func (e *event) cursorPath() string {
-	return filepath.Join(e.stateDir, hash(e.in.Transcript)[:24]+".cursor.json")
+	key := e.in.Transcript
+	if !e.h.transcript {
+		key = e.in.Harness + ":" + e.in.SessionID
+	}
+	return filepath.Join(e.stateDir, hash(key)[:24]+".cursor.json")
+}
+
+// loadState is the session's message count and latest requests; nil when
+// they are not known.
+func (e *event) loadState() (*transcripts.Cursor, error) {
+	if e.h.transcript {
+		cursor, err := e.readTranscript()
+		if cursor != nil {
+			recent, _ := cursor.State["recent"].([]any)
+			kept := make([]any, len(recent))
+			for i, line := range recent {
+				kept[i] = line
+				if text, ok := line.(string); ok {
+					kept[i] = e.private(text)
+				}
+			}
+			cursor.State["recent"] = kept
+		}
+		return cursor, err
+	}
+	if e.in.SessionID == "" {
+		return nil, nil
+	}
+	cursor := transcripts.LoadCursor(e.cursorPath())
+	if cursor == nil || cursor.Recipe != foldRecipe {
+		return nil, nil
+	}
+	return cursor, nil
 }
 
 // readTranscript catches up with the conversation; nil when there is no file.
@@ -146,6 +196,14 @@ func (e *event) save(c *transcripts.Cursor) error {
 
 // saveTranscript queues the transcript, if it is to be ingested.
 func (e *event) saveTranscript(c *transcripts.Cursor) error {
+	if !e.h.transcript {
+		// There is no file to read. Said once a session, not on every save.
+		if e.cfg.IngestTranscript && c.State["ingest_noted"] != true {
+			c.State["ingest_noted"] = true
+			return logLine("ingest_transcript is not supported for " + e.in.Harness + "; skipped")
+		}
+		return nil
+	}
 	if e.cfg.IngestTranscript {
 		session := e.session()
 		project := transcripts.ProjectFromCWD(e.in.CWD)
@@ -170,11 +228,27 @@ func (e *event) saveTranscript(c *transcripts.Cursor) error {
 	return nil
 }
 
+// onPrompt notes a message for a host that has no transcript to count them in.
+func onPrompt(e *event) (answer, error) {
+	if e.h.transcript || e.in.SessionID == "" || strings.TrimSpace(e.in.Prompt) == "" {
+		return answer{}, nil
+	}
+	cursor, err := e.loadState()
+	if err != nil {
+		return answer{}, err
+	}
+	if cursor == nil {
+		cursor = &transcripts.Cursor{Recipe: foldRecipe, State: map[string]any{}}
+	}
+	addPrompt(cursor.State, e.private(e.in.Prompt))
+	return answer{}, saveCursor(e.cursorPath(), cursor)
+}
+
 func onStop(e *event) (answer, error) {
 	if e.in.Reentered {
 		return answer{}, nil
 	}
-	cursor, err := e.readTranscript()
+	cursor, err := e.loadState()
 	if cursor == nil || err != nil {
 		return answer{}, err
 	}
@@ -188,18 +262,61 @@ func onStop(e *event) (answer, error) {
 		}
 	}
 	// Last: a job queued twice is dropped by its key, one never queued is lost.
-	return out, transcripts.SaveCursor(e.cursorPath(), cursor)
+	return out, saveCursor(e.cursorPath(), cursor)
+}
+
+// forgetPrompts ends a session counted here. The count stays: a chat that is
+// reopened would otherwise reach 15 again and be taken for the checkpoint it
+// had.
+func (e *event) forgetPrompts(c *transcripts.Cursor) error {
+	c.State["recent"] = []any{}
+	if err := saveCursor(e.cursorPath(), c); err != nil {
+		return err
+	}
+	states, err := os.ReadDir(e.stateDir)
+	if err != nil {
+		return err
+	}
+	oldest := time.Now().Add(-stateDays * 24 * time.Hour)
+	for _, entry := range states {
+		if !strings.HasSuffix(entry.Name(), ".cursor.json") {
+			continue
+		}
+		// A file that is gone was removed by another session's hook.
+		if info, err := entry.Info(); err == nil && info.ModTime().Before(oldest) {
+			if err := os.Remove(filepath.Join(e.stateDir, entry.Name())); err != nil &&
+				!errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// drain has what is queued filed. That takes a process of its own, which
+// loads the whole store, so there is none when nothing is queued.
+func (e *event) drain() error {
+	pending, err := spool.HasPending(e.storePath, e.collection)
+	if err != nil {
+		return err
+	}
+	if pending {
+		return spawnDrain(e.storePath, e.collection)
+	}
+	_, err = spool.PruneFailed(e.storePath, e.collection, time.Now())
+	return err
 }
 
 func onSessionEnd(e *event) (answer, error) {
-	cursor, err := e.readTranscript()
+	cursor, err := e.loadState()
 	if err != nil {
 		return answer{}, err
 	}
 	if cursor != nil {
 		if unsaved(cursor) > 0 {
 			err = e.save(cursor)
-		} else if number(cursor.State, "count") > 0 && int(cursor.Offset) != number(cursor.State, "queued_offset") {
+		} else if e.h.transcript && number(cursor.State, "count") > 0 &&
+			int(cursor.Offset) != number(cursor.State, "queued_offset") {
 			// Nothing new from the user, but the reply went on after the
 			// transcript was last queued, as it does past a compaction.
 			err = e.saveTranscript(cursor)
@@ -208,14 +325,20 @@ func onSessionEnd(e *event) (answer, error) {
 			return answer{}, err
 		}
 	}
-	if err := os.Remove(e.cursorPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return answer{}, err
+	if e.h.transcript {
+		if err := os.Remove(e.cursorPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return answer{}, err
+		}
+	} else if cursor != nil {
+		if err := e.forgetPrompts(cursor); err != nil {
+			return answer{}, err
+		}
 	}
-	return answer{}, spawnDrain(e.storePath, e.collection)
+	return answer{}, e.drain()
 }
 
 func onPreCompact(e *event) (answer, error) {
-	cursor, err := e.readTranscript()
+	cursor, err := e.loadState()
 	if err != nil {
 		return answer{}, err
 	}
@@ -223,11 +346,11 @@ func onPreCompact(e *event) (answer, error) {
 		if err := e.save(cursor); err != nil {
 			return answer{}, err
 		}
-		if err := transcripts.SaveCursor(e.cursorPath(), cursor); err != nil {
+		if err := saveCursor(e.cursorPath(), cursor); err != nil {
 			return answer{}, err
 		}
 	}
-	return answer{}, spawnDrain(e.storePath, e.collection)
+	return answer{}, e.drain()
 }
 
 func onSessionStart(e *event) (answer, error) {
@@ -238,6 +361,7 @@ func onSessionStart(e *event) (answer, error) {
 }
 
 var handlers = map[string]func(*event) (answer, error){
+	"prompt":        onPrompt,
 	"stop":          onStop,
 	"session-end":   onSessionEnd,
 	"pre-compact":   onPreCompact,
@@ -245,9 +369,17 @@ var handlers = map[string]func(*event) (answer, error){
 }
 
 // Events lists the accepted --event values.
-func Events() []string { return []string{"stop", "session-end", "pre-compact", "session-start"} }
+func Events() []string {
+	return []string{"prompt", "stop", "session-end", "pre-compact", "session-start"}
+}
 
-func handle(name, harness string, payload map[string]any) (answer, error) {
+// call is the command line of one firing.
+type call struct {
+	event, harness    string
+	store, collection string // "" for the configured one
+}
+
+func handle(c call, payload map[string]any) (answer, error) {
 	files, err := configfile.Load()
 	if err != nil {
 		return answer{}, err
@@ -260,39 +392,50 @@ func handle(name, harness string, payload map[string]any) (answer, error) {
 	if err != nil || !cfg.Enabled {
 		return answer{}, err
 	}
+	if c.store != "" {
+		storePath = sidecar.ExpandUser(c.store)
+	}
+	if c.collection != "" {
+		collection = c.collection
+	}
 	home, err := homeDir()
 	if err != nil {
 		return answer{}, err
 	}
-	return handlers[name](&event{
+	return handlers[c.event](&event{
 		cfg:        cfg,
 		storePath:  storePath,
 		collection: collection,
-		in:         parseInput(harness, payload),
+		in:         parseInput(c.harness, payload),
+		h:          harnesses[c.harness],
 		stateDir:   filepath.Join(home, "hook_state"),
+		redactPII:  PrivacyMode(files) == privacy.RedactMode,
 	})
 }
 
-func parseArgs(args []string) (name, harness string, err error) {
+func parseArgs(args []string) (c call, err error) {
 	fs := flag.NewFlagSet("ai-houkai-hook", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	fs.StringVar(&name, "event", "", "")
-	fs.StringVar(&harness, "harness", "claude-code", "")
+	fs.StringVar(&c.event, "event", "", "")
+	fs.StringVar(&c.harness, "harness", "claude-code", "")
+	// A client that runs a plain command line has nowhere to put environment.
+	fs.StringVar(&c.store, "store", "", "")
+	fs.StringVar(&c.collection, "collection", "", "")
 	if err := fs.Parse(args); err != nil {
-		return "", "", err
+		return call{}, err
 	}
 	if fs.NArg() > 0 {
-		return "", "", fmt.Errorf("unrecognized arguments: %s", strings.Join(fs.Args(), " "))
+		return call{}, fmt.Errorf("unrecognized arguments: %s", strings.Join(fs.Args(), " "))
 	}
-	if !slices.Contains(Events(), name) {
-		return "", "", fmt.Errorf("--event must be one of %s — got '%s'",
-			strings.Join(Events(), ", "), name)
+	if !slices.Contains(Events(), c.event) {
+		return call{}, fmt.Errorf("--event must be one of %s — got '%s'",
+			strings.Join(Events(), ", "), c.event)
 	}
-	if !slices.Contains(Harnesses(), harness) {
-		return "", "", fmt.Errorf("--harness must be one of %s — got '%s'",
-			strings.Join(Harnesses(), ", "), harness)
+	if !slices.Contains(Harnesses(), c.harness) {
+		return call{}, fmt.Errorf("--harness must be one of %s — got '%s'",
+			strings.Join(Harnesses(), ", "), c.harness)
 	}
-	return name, harness, nil
+	return c, nil
 }
 
 func readPayload(stdin io.Reader) (map[string]any, error) {
@@ -318,22 +461,18 @@ func readPayload(stdin io.Reader) (map[string]any, error) {
 	return object, nil
 }
 
-func run(args []string, stdin io.Reader) (out answer, err error) {
+func run(c call, stdin io.Reader) (out answer, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			out, err = answer{}, fmt.Errorf("panic: %v\n%s", p, debug.Stack())
 		}
 	}()
-	name, harness, err := parseArgs(args)
-	if err != nil {
-		return answer{}, err
-	}
 	payload, err := readPayload(stdin)
 	if err == nil {
-		out, err = handle(name, harness, payload)
+		out, err = handle(c, payload)
 	}
 	if err != nil {
-		return answer{}, fmt.Errorf("%s: %w", name, err)
+		return answer{}, fmt.Errorf("%s: %w", c.event, err)
 	}
 	return out, nil
 }
@@ -342,11 +481,18 @@ func run(args []string, stdin io.Reader) (out answer, err error) {
 // fails, because a memory hook must not break the user's session: what went
 // wrong is in ~/.ai_houkai/hooks.log.
 func Main(args []string, stdin io.Reader, stdout io.Writer) {
-	out, err := run(args, stdin)
+	c, err := parseArgs(args)
+	if err != nil {
+		_ = logLine("ERROR " + err.Error())
+		_, _ = fmt.Fprintln(stdout, "{}")
+		return
+	}
+	out, err := run(c, stdin)
 	if err != nil {
 		_ = logLine("ERROR " + err.Error())
 	}
-	_, _ = fmt.Fprintln(stdout, out)
+	// Whatever happened above: Cursor waits for "continue".
+	_, _ = fmt.Fprintln(stdout, harnesses[c.harness].render(c.event, out))
 }
 
 // logLine appends to the hook log, keeping at most two files of about logBytes.

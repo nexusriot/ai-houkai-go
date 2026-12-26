@@ -333,7 +333,19 @@ func (e *Engine) Reflect(ctx context.Context, dryRun bool, consolidate Consolida
 			continue
 		}
 
-		newMem, _, _, err := e.store.Remember(ctx, text, memory.RememberOpts{
+		// Room is made first, and not from the memories being summarised.
+		writeCtx := ctx
+		if rm, ok := e.store.(roomMaker); ok {
+			members := make([]string, len(cluster))
+			for i, m := range cluster {
+				members[i] = m.ID
+			}
+			var err error
+			if writeCtx, err = rm.RoomFor(ctx, 1, members); err != nil {
+				return created, err
+			}
+		}
+		newMem, _, _, err := e.store.Remember(writeCtx, text, memory.RememberOpts{
 			Type:       memory.Semantic,
 			Tags:       tags,
 			Importance: memory.Float32Ptr(avgImp),
@@ -436,4 +448,10 @@ func defaultSummarizer(_ context.Context, ms []memory.Memory) (string, error) {
 		full = string(r[:512])
 	}
 	return full, nil
+}
+
+// roomMaker is the store's cap on its size, where it has one: optional, as a
+// fake store need not grow a quota.
+type roomMaker interface {
+	RoomFor(ctx context.Context, n int, keep []string) (context.Context, error)
 }

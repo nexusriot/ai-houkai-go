@@ -228,6 +228,12 @@ func (s *MemoryStore) namesDiffer(r *embedderRecord) bool {
 // unknown (an empty collection, or one no record exists for); "ok" is false
 // only for a mismatch.
 func (s *MemoryStore) EmbedderStatus(ctx context.Context) map[string]any {
+	return s.embedderStatus(ctx, func() int { return s.embedderDim(ctx) })
+}
+
+// embedderStatus is EmbedderStatus with the embedder's width supplied by the
+// caller, who may already know that the embedder does not answer.
+func (s *MemoryStore) embedderStatus(ctx context.Context, embedderDim func() int) map[string]any {
 	stored := s.storedDim(ctx)
 	r := s.recordedEmbedder(stored)
 	configured, _ := s.embeddingIdentity()
@@ -242,7 +248,7 @@ func (s *MemoryStore) EmbedderStatus(ctx context.Context) map[string]any {
 	if r != nil {
 		expected = r.Dimension
 	}
-	dim := s.embedderDim(ctx)
+	dim := embedderDim()
 	switch {
 	case (r != nil && s.namesDiffer(r)) || (dim > 0 && expected > 0 && dim != expected):
 		out["ok"], out["state"] = false, "mismatch"
@@ -399,6 +405,9 @@ func (s *MemoryStore) embed(ctx context.Context, texts []string) ([][]float32, e
 // rows are read again before the write, so nothing deleted meanwhile comes back
 // and no edit is lost.
 func (s *MemoryStore) RebuildVectors(ctx context.Context) (int, error) {
+	if err := s.refuseWithinScope("rebuild_vectors"); err != nil {
+		return 0, err
+	}
 	if err := s.refuseIfReadOnly(); err != nil {
 		return 0, err
 	}
@@ -444,7 +453,14 @@ func (s *MemoryStore) RebuildVectors(ctx context.Context) (int, error) {
 		// Rebuilt empty: the old record describes nothing any more.
 		return 0, DeleteEmbedderRecord(s.cfg.Path, s.cfg.Collection)
 	}
-	if err := s.addVectors(context.WithoutCancel(ctx), items); err != nil {
+	// Through the gateway like any other write, only without the embedder
+	// check: this is how a mismatch is repaired.
+	ctx, done, err := s.whole(context.WithoutCancel(ctx))
+	if err != nil {
+		return 0, err
+	}
+	defer done()
+	if err := s.addVectors(waiveQuota(ctx), items); err != nil {
 		return 0, err
 	}
 	s.journalEntry("rebuild_vectors", "", nil, nil, map[string]any{"count": len(items)})

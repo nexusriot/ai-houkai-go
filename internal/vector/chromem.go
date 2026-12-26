@@ -313,6 +313,12 @@ next:
 }
 
 func (b *ChromemBackend) Query(ctx context.Context, embedding []float32, k int) ([]Hit, error) {
+	return b.QueryWhere(ctx, embedding, k, nil)
+}
+
+// QueryWhere is Query among the rows whose metadata matches every pair in
+// where; nil is every row.
+func (b *ChromemBackend) QueryWhere(ctx context.Context, embedding []float32, k int, where map[string]string) ([]Hit, error) {
 	end, err := b.beginRead()
 	if err != nil {
 		return nil, err
@@ -326,7 +332,7 @@ func (b *ChromemBackend) Query(ctx context.Context, embedding []float32, k int) 
 	if k > n {
 		k = n
 	}
-	results, err := b.collection.QueryEmbedding(ctx, embedding, k, nil, nil)
+	results, err := b.collection.QueryEmbedding(ctx, embedding, k, where, nil)
 	if err != nil {
 		return nil, err
 	}

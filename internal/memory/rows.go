@@ -34,6 +34,11 @@ func (s *MemoryStore) writeChanges(ctx context.Context, changes []change) (int, 
 	for i, c := range changes {
 		patches[i] = vector.MetadataPatch{ID: c.mem.ID, Meta: MemoryToMetadata(c.mem)}
 	}
+	ctx, done, err := s.whole(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer done()
 	n, err := s.backend.UpdateMetadataMany(ctx, patches)
 	for _, c := range changes[:n] {
 		s.journalEntry("edit", c.mem.ID, c.before, c.mem.ToDict(), c.meta)

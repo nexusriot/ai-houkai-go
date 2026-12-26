@@ -323,6 +323,11 @@ func (s *MemoryStore) addBuilt(ctx context.Context, mems []Memory, vecs [][]floa
 	for i, m := range mems {
 		items[i] = vector.Item{ID: m.ID, Content: m.Text, Embedding: vecs[i], Metadata: MemoryToMetadata(m)}
 	}
+	ctx, done, err := s.whole(ctx)
+	if err != nil {
+		return err
+	}
+	defer done()
 	if err := s.backend.Add(ctx, items); err != nil {
 		return err
 	}
@@ -330,5 +335,6 @@ func (s *MemoryStore) addBuilt(ctx context.Context, mems []Memory, vecs [][]floa
 		s.recordCall("remember")
 		s.journalEntry("remember", m.ID, nil, m.ToDict(), nil)
 	}
+	s.gapsAnswered(ctx, mems, vecs)
 	return nil
 }

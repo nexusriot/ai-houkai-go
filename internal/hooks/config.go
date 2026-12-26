@@ -193,3 +193,23 @@ func Target(files map[string]any) (storePath, collection string, err error) {
 	}
 	return sidecar.ExpandUser(storePath), collection, nil
 }
+
+// PrivacyMode is the store's privacy tier (off, tag or redact) as far as a
+// hook needs it: whether what it keeps is to be redacted first. An unusable
+// value counts as "redact".
+func PrivacyMode(files map[string]any) string {
+	mode := os.Getenv("AI_HOUKAI_PRIVACY")
+	if mode == "" {
+		mode, _ = files["privacy"].(string)
+		if mode == "" && files["privacy"] != nil {
+			return "redact"
+		}
+	}
+	switch mode = strings.ToLower(strings.TrimSpace(mode)); mode {
+	case "":
+		return "off"
+	case "off", "tag", "redact":
+		return mode
+	}
+	return "redact"
+}

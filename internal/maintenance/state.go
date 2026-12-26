@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/nexusriot/ai-houkai-go/internal/decay"
@@ -54,6 +53,9 @@ type Config struct {
 	// FrequencyWeight > 0 makes frequently-recalled memories resist decay
 	// (forwarded to decay.Engine; 0 = recency-only, the default).
 	FrequencyWeight float32
+	// UtilityWeight > 0 makes feedback on a memory count in decay (forwarded
+	// to decay.Engine; 0 = ignored, the default).
+	UtilityWeight float32
 
 	// Summarizer is forwarded to the reflection engine (e.g. from
 	// reflect.BuildSummarizer("ollama:llama3.1")). Nil → the built-in
@@ -66,6 +68,18 @@ type Config struct {
 	// AutolinkApply links memories that share names whenever reflection runs.
 	// Off by default: the links are otherwise only proposed, for review.
 	AutolinkApply bool
+
+	// LinksReindex indexes incoming links once, on the first tick that finds
+	// a collection without the index.
+	LinksReindex bool
+
+	// BackupEvery backs up the whole store when at least this many seconds
+	// have passed since the last scheduled backup; <= 0 = never. BackupKeep
+	// is how many scheduled backups of this store stay in BackupDir (default
+	// 7, and memory.DefaultBackupDir); those a person made are never deleted.
+	BackupEvery float64
+	BackupKeep  int
+	BackupDir   string
 }
 
 // State is the persisted maintenance state, shared between the daemon,
@@ -79,6 +93,8 @@ type State struct {
 	TotalPurged    int     `json:"total_purged"`
 	// TotalTrashPurged is cumulative trashed memories dropped past retention.
 	TotalTrashPurged int `json:"total_trash_purged"`
+	// LastBackupAt is when the store was last backed up on a schedule.
+	LastBackupAt float64 `json:"last_backup_at"`
 }
 
 // LoadState reads the state file (a zero State if it is missing/unreadable).
@@ -136,6 +152,20 @@ type TickResult struct {
 	Autolinked     int
 	AutolinkErr    error
 
+	// LinksIndexed is the links found when the index of incoming links was
+	// built; nil when it was not built on this tick.
+	LinksIndexed *int
+	LinksErr     error
+	// Evicted is what went to get back under a cap that was lowered.
+	Evicted  int
+	QuotaErr error
+
+	// RanBackup: a scheduled backup was due. BackupPath is where it was
+	// written, "" when a recent enough one was found.
+	RanBackup  bool
+	BackupPath string
+	BackupErr  error
+
 	Err error
 }
 
@@ -155,12 +185,12 @@ func lockState(statePath string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+	if _, err := flock(f, true); err != nil {
 		_ = f.Close()
 		return nil, err
 	}
 	return func() {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		funlock(f)
 		_ = f.Close()
 	}, nil
 }
@@ -205,11 +235,15 @@ func tickLocked(ctx context.Context, store decay.Storable, reflStore reflectpkg.
 	if full != nil {
 		// First, so a decay or reflection run sees what the hooks saved.
 		drainSpool(ctx, full, cfg, &res)
+		indexLinks(ctx, full, cfg, &res)
+		// Before anything below deletes what a backup should still hold.
+		backupStore(ctx, full, cfg, &st, &res, nowUnix)
 	}
 
 	if jobDue(st.LastDecayAt, cfg.DecayEvery, nowUnix) {
 		res.RanDecay = true
 		de := decay.New(store, cfg.DecayRate, cfg.MinScore, cfg.ProtectTypes, cfg.FrequencyWeight)
+		de.UtilityWeight = cfg.UtilityWeight
 		pruned, err := de.Prune(ctx, false)
 		if err != nil {
 			// One failing job must not prevent the other from running
@@ -273,6 +307,9 @@ func tickLocked(ctx context.Context, store decay.Storable, reflStore reflectpkg.
 		}
 	}
 
+	if full != nil {
+		keepQuota(ctx, full, &res)
+	}
 	if statePath != "" {
 		if err := st.Save(statePath); err != nil {
 			// Unsaved, every job runs again on every tick.
@@ -296,6 +333,76 @@ func drainSpool(ctx context.Context, store *memory.MemoryStore, cfg Config, res 
 	sc := store.Config()
 	_, perr := spool.PruneFailed(sc.Path, sc.Collection, time.Now())
 	res.SpoolErr = errors.Join(err, perr)
+}
+
+// indexLinks builds the index of incoming links for a collection that has
+// none, once: after that every write keeps it.
+func indexLinks(ctx context.Context, store *memory.MemoryStore, cfg Config, res *TickResult) {
+	// The index is the collection's: a store bound to a scope cannot build it.
+	if !cfg.LinksReindex || store.ReadOnly() || !store.ScopeOf().IsZero() {
+		return
+	}
+	status, err := store.LinksStatus(ctx)
+	if err == nil && status["indexed"] == false {
+		var report memory.LinkIndexReport
+		if report, err = store.LinksReindex(ctx, false); err == nil {
+			res.LinksIndexed = &report.Edges
+		}
+	}
+	if err != nil {
+		res.LinksErr = err
+		log.Printf("ai-houkai: indexing links failed: %v", err)
+	}
+}
+
+// backupStore backs up the whole store when the schedule says so, and keeps
+// the newest BackupKeep of the backups made this way.
+func backupStore(ctx context.Context, store *memory.MemoryStore, cfg Config, st *State, res *TickResult, nowUnix float64) {
+	if cfg.BackupEvery <= 0 || !jobDue(st.LastBackupAt, cfg.BackupEvery, nowUnix) {
+		return
+	}
+	res.RanBackup = true
+	dir, keep := cfg.BackupDir, cfg.BackupKeep
+	if dir == "" {
+		dir = memory.DefaultBackupDir
+	}
+	if keep < 1 {
+		keep = 7
+	}
+	path := store.Config().Path
+	// Each collection has a schedule of its own, and a backup holds all of
+	// them: the first to be due makes it.
+	mine := memory.StoreID(path)
+	for _, b := range memory.ListBackups(dir) {
+		if age := nowUnix - b.CreatedAt; b.State == "ok" && b.Auto && b.StoreID == mine && age >= 0 && age < cfg.BackupEvery {
+			st.LastBackupAt = b.CreatedAt
+			return
+		}
+	}
+	made, err := store.Backup(ctx, dir, memory.BackupOpts{Auto: true})
+	if err == nil {
+		res.BackupPath, st.LastBackupAt = made.Path, nowUnix
+		_, err = memory.PruneBackups(dir, path, keep, true)
+	}
+	if err != nil {
+		res.BackupErr = err
+		log.Printf("ai-houkai: backup failed: %v", err)
+	}
+}
+
+// keepQuota evicts down to a cap that was lowered since: writes keep to the
+// cap themselves.
+func keepQuota(ctx context.Context, store *memory.MemoryStore, res *TickResult) {
+	quota, err := store.QuotaStatus(ctx)
+	if err == nil && quota != nil && quota["policy"] != "reject" && quota["used"].(int) > quota["max"].(int) {
+		var gone []memory.Eviction
+		gone, err = store.Evict(ctx, nil)
+		res.Evicted = len(gone)
+	}
+	if err != nil {
+		res.QuotaErr = err
+		log.Printf("ai-houkai: eviction failed: %v", err)
+	}
 }
 
 // expirable is the optional store capability the purge job needs; the concrete
@@ -337,9 +444,9 @@ func HoldPid(path string) (release func(), err error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if busy, err := flock(f, false); busy || err != nil {
 		_ = f.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) {
+		if busy {
 			return nil, fmt.Errorf("%w (pid %d)", ErrRunning, ReadPid(path))
 		}
 		return nil, err
@@ -368,7 +475,7 @@ func IsAlive(path string) bool {
 		return false
 	}
 	defer f.Close()
-	return errors.Is(syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB), syscall.EWOULDBLOCK)
+	return heldByAnother(f, path)
 }
 
 // StopDaemon sends SIGTERM to the daemon holding the pid file at path. Returns
@@ -382,7 +489,7 @@ func StopDaemon(path string) bool {
 	if err != nil {
 		return false
 	}
-	return proc.Signal(syscall.SIGTERM) == nil
+	return terminate(proc) == nil
 }
 
 // startTimeout bounds the wait for a new daemon to open its store.
@@ -402,7 +509,7 @@ func SpawnDetached(exe, storePath, collection, logPath, pidPath string) (int, er
 	cmd := exec.Command(exe, args...)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // detach into its own session
+	detach(cmd) // into its own session
 	if err := cmd.Start(); err != nil {
 		return 0, err
 	}

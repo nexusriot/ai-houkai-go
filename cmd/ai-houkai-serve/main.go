@@ -30,6 +30,9 @@ import (
 func main() {
 	// Same resolution chain as the CLI/MCP: defaults → /etc → user → env.
 	cfg := cli.ResolveConfig("", "")
+	if err := cli.CheckPrivacy(cfg); err != nil {
+		log.Fatal(err)
+	}
 	hookCfg, err := hooks.LoadConfig()
 	if err != nil {
 		log.Fatal(err)
@@ -65,7 +68,11 @@ func main() {
 	}
 	defer backend.Close()
 
-	store := memory.NewMemoryStore(backend, embedder, cli.StoreConfig(cfg, "http", false))
+	store, err := memory.OpenMemoryStore(backend, embedder, cli.StoreConfig(cfg, "http", false))
+	if err != nil {
+		log.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = store.FlushCorecall() }() // counts of the last seconds
 
 	host := envOr("AI_HOUKAI_HTTP_HOST", "127.0.0.1")
 	port := 8077

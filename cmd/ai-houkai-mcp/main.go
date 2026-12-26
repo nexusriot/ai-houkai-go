@@ -35,6 +35,9 @@ func main() {
 	// Use the same resolution chain as the CLI: defaults → /etc config →
 	// user config → env vars.
 	cfg := cli.ResolveConfig("", "")
+	if err := cli.CheckPrivacy(cfg); err != nil {
+		log.Fatal(err)
+	}
 
 	var embedder embed.Embedder
 	switch cfg.EmbedProvider {
@@ -76,8 +79,14 @@ func main() {
 		}()
 	}
 
-	store := memory.NewMemoryStore(backend, embedder,
-		cli.StoreConfig(cfg, "mcp", envBool("AI_HOUKAI_AUTO_IMPORTANCE")))
+	storeCfg := cli.StoreConfig(cfg, "mcp", envBool("AI_HOUKAI_AUTO_IMPORTANCE"))
+	// Known before the store opens: a read-only one does not start encrypting.
+	storeCfg.ReadOnly = storeCfg.ReadOnly || *readOnly
+	store, err := memory.OpenMemoryStore(backend, embedder, storeCfg)
+	if err != nil {
+		log.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = store.FlushCorecall() }() // counts of the last seconds
 
 	if *readOnly {
 		store.EnterReadOnly()

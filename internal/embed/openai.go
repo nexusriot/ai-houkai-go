@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strings"
 	"sync/atomic"
 )
 
@@ -25,13 +26,14 @@ func NewOpenAI(apiKey, model string) *OpenAIEmbedder {
 
 // NewOpenAICompatible builds an embedder against any service that speaks the
 // OpenAI /v1/embeddings protocol (e.g. DigitalOcean Serverless Inference,
-// llama.cpp's openai-compat server, vLLM, Together, etc.). The baseURL should
-// be the host root without the /v1 suffix — e.g. "https://inference.do-ai.run".
+// llama.cpp's openai-compat server, vLLM, Together, etc.). The baseURL is the
+// host root, e.g. "https://inference.do-ai.run"; most services give their
+// address with the /v1 already in it, and that is taken as well.
 func NewOpenAICompatible(apiKey, model, baseURL string) *OpenAIEmbedder {
 	return &OpenAIEmbedder{
 		APIKey:  apiKey,
 		Model:   model,
-		BaseURL: baseURL,
+		BaseURL: strings.TrimSuffix(strings.TrimRight(baseURL, "/"), "/v1"),
 		client:  &http.Client{Timeout: embedTimeout},
 	}
 }

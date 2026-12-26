@@ -111,6 +111,25 @@ func newDoctorCmd() *cobra.Command {
 			// 7. Audit journal reachable.
 			add("journal", true, map[string]any{"enabled": store.Journal() != nil})
 
+			// 8. Whether incoming links are indexed. Without it reads are
+			//    slower, not wrong, so it never fails the check.
+			if links, err := store.LinksStatus(ctx); err == nil {
+				if indexed, _ := links["indexed"].(bool); indexed && store.Journal() == nil {
+					links["note"] = "journaling is off: writes by an older version would go unnoticed"
+				} else if !indexed {
+					links["note"] = "run `houkai links reindex`"
+				}
+				add("link_index", true, links)
+			}
+
+			// 9. A cap that writes are about to hit.
+			if quota, err := store.QuotaStatus(ctx); err == nil && quota != nil {
+				if pct, _ := quota["pct"].(float64); quota["policy"] == "reject" && pct >= 90 {
+					quota["note"] = "new memories will soon be refused: raise the cap, or see `houkai quota plan`"
+				}
+				add("quota", true, quota)
+			}
+
 			return reportChecks(checks, asJSON)
 		},
 	}

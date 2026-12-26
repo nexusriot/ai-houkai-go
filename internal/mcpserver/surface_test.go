@@ -2,6 +2,8 @@ package mcpserver
 
 import (
 	"fmt"
+	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -176,6 +178,9 @@ func TestNukeToolRequiresConfirmPhrase(t *testing.T) {
 	if refused["ok"] != false || refused["deleted"].(float64) != 0 {
 		t.Fatalf("nuke without the phrase = %v, want refused", refused)
 	}
+	if st := callTool(t, s, "stats", map[string]any{}); st["count"] != 1.0 {
+		t.Errorf("stats count = %v, want 1 (upstream's name for the size)", st["count"])
+	}
 	if n := callTool(t, s, "stats", map[string]any{})["total"].(float64); n != 1 {
 		t.Fatalf("count after refused nuke = %v, want 1", n)
 	}
@@ -312,5 +317,59 @@ func TestStateAtAndGetAtTool(t *testing.T) {
 	one := callTool(t, s, "get_at", map[string]any{"memory_id": id, "ts": ts})
 	if one["ok"] != true || one["text"] != "mcp point in time" {
 		t.Errorf("get_at = %v", one)
+	}
+}
+
+func TestEvalRecallToolResolvesSpans(t *testing.T) {
+	store := newTestStore(t)
+	s := New(store, "/store", "test")
+	a := callTool(t, s, "remember", map[string]any{
+		"text": "webhooks are retried five times before they are dropped", "source": "docs/api.md"})["id"].(string)
+	callTool(t, s, "remember", map[string]any{"text": "postgres vacuum runs nightly", "source": "docs/db.md"})
+
+	span := func(source, text string) map[string]any {
+		return map[string]any{"cases": []any{map[string]any{
+			"query": "webhooks are retried five times before they are dropped",
+			"spans": []any{map[string]any{"source": source, "text": text}},
+		}}}
+	}
+	out := callTool(t, s, "eval_recall", span("docs/api.md", "retried five times"))
+	if out["recall_at_k"] != 1.0 || out["mrr"] != 1.0 {
+		t.Errorf("scores = %v", out)
+	}
+	if got := out["per_case"].([]any)[0].(map[string]any)["retrieved"].([]any)[0]; got != a {
+		t.Errorf("retrieved %v first, want %s", got, a)
+	}
+	// A passage the source no longer has is an error, not a zero score.
+	for _, miss := range []map[string]any{span("docs/api.md", "retried six times"), span("docs/db.md", "retried five times")} {
+		if out := callTool(t, s, "eval_recall", miss); out["error"] == nil ||
+			!strings.Contains(out["error"].(string), "case 0: no memory from source") {
+			t.Errorf("out = %v", out)
+		}
+	}
+}
+
+// The tool reports the whole set only: tags are accepted and not broken down.
+func TestEvalRecallToolReportsTheWholeSetOnly(t *testing.T) {
+	store := newTestStore(t)
+	s := New(store, "/store", "test")
+	a := callTool(t, s, "remember", map[string]any{"text": "the deploy runbook lives in ops"})["id"].(string)
+	for _, text := range []string{"postgres vacuum runs nightly", "the cache is redis", "releases go out on thursdays"} {
+		callTool(t, s, "remember", map[string]any{"text": text})
+	}
+	out := callTool(t, s, "eval_recall", map[string]any{"cases": []any{
+		map[string]any{"query": "the deploy runbook lives in ops", "relevant_ids": []any{a}, "tags": []any{"dev"}},
+		map[string]any{"query": "the cache is redis", "relevant_ids": []any{a}, "tags": []any{"test"}},
+		map[string]any{"query": "releases go out on thursdays", "relevant_ids": []any{a}, "tags": []any{"test"}},
+	}})
+	if _, ok := out["by_tag"]; ok || out["n"].(float64) != 3 {
+		t.Errorf("out = %v", out)
+	}
+	// Averages come to four places.
+	for _, name := range []string{"recall_at_k", "precision_at_k", "mrr", "map", "ndcg_at_k", "hit_rate_at_k"} {
+		v := out[name].(float64)
+		if math.Abs(v*1e4-math.Round(v*1e4)) > 1e-9 {
+			t.Errorf("%s = %v is not rounded to four places", name, v)
+		}
 	}
 }

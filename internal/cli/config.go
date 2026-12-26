@@ -6,10 +6,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
+	"github.com/nexusriot/ai-houkai-go/internal/encrypt"
 	"github.com/nexusriot/ai-houkai-go/internal/maintenance"
+	"github.com/nexusriot/ai-houkai-go/internal/memory"
 )
 
 // ImportanceDefault is a default_importance config value: either a float or
@@ -60,7 +63,117 @@ type Config struct {
 	Maintenance       MaintenanceConfig `toml:"maintenance"`
 	// AutoEntities records the names found in every stored text.
 	AutoEntities bool `toml:"auto_entities"`
+
+	// Quota caps a collection; see memory.StoreConfig.MaxMemories.
+	Quota QuotaConfig `toml:"quota"`
+	// Privacy is the privacy tier: off | tag | redact. PIIKinds narrows or
+	// widens the kinds looked for. KeyFile names a file holding the key that
+	// seals the journal and exports (the key itself is never in this file).
+	Privacy  string   `toml:"privacy"`
+	PIIKinds []string `toml:"pii_kinds"`
+	KeyFile  string   `toml:"key_file"`
+	// FeedbackLogQueries keeps the question feedback is about, in the journal.
+	FeedbackLogQueries bool `toml:"feedback_log_queries"`
+	// Corecall counts which memories are recalled together.
+	Corecall bool `toml:"corecall"`
+	// GapResolve / GapOnMiss are `true` (the default similarity) or the
+	// similarity itself. ImplicitFeedback learns from what an agent does with
+	// a result. All experimental and off by default.
+	GapResolve       Similarity `toml:"gap_resolve"`
+	GapOnMiss        Similarity `toml:"gap_on_miss"`
+	ImplicitFeedback bool       `toml:"implicit_feedback"`
+
+	// Scope is whose memories this process works with; from --owner/--agent/
+	// --session or AI_HOUKAI_OWNER_ID / _AGENT_ID / _SESSION_ID, never from a
+	// config file.
+	Scope memory.Scope `toml:"-"`
+	// EncryptionKey is the resolved key text (AI_HOUKAI_KEY, AI_HOUKAI_KEY_FILE
+	// or key_file); KeyError says why it could not be read.
+	EncryptionKey string `toml:"-"`
+	KeyError      string `toml:"-"`
 }
+
+// Default similarities behind `gap_resolve = true` and `gap_on_miss = true`.
+const (
+	GapResolveDefault = 0.65
+	GapMissDefault    = 0.3
+)
+
+// Similarity is a setting that is `true` (use the default), `false` (off) or
+// the similarity itself, above 0 and at most 1.
+type Similarity struct {
+	On    bool
+	Value float64 // 0 = the default for the setting
+	Err   string  // why the value given cannot be used
+}
+
+// UnmarshalTOML accepts a bool or a number.
+func (t *Similarity) UnmarshalTOML(v any) error {
+	switch x := v.(type) {
+	case bool:
+		*t = Similarity{On: x}
+	case float64:
+		*t = similarityOf(x)
+	case int64:
+		*t = similarityOf(float64(x))
+	default:
+		return fmt.Errorf("must be true, false or a similarity above 0 and at most 1, got %T", v)
+	}
+	return nil
+}
+
+func similarityOf(x float64) Similarity {
+	if x == 0 {
+		return Similarity{}
+	}
+	if !(x > 0 && x <= 1) {
+		return Similarity{Err: fmt.Sprintf("must be true, or a similarity above 0 and at most 1, got %v", x)}
+	}
+	return Similarity{On: true, Value: x}
+}
+
+// similarityFromEnv reads AI_HOUKAI_GAP_RESOLVE and the like: a truthy word,
+// or the similarity. Anything else ("off", "no") is off.
+func similarityFromEnv(v string) Similarity {
+	if envTruthy(v) {
+		return Similarity{On: true}
+	}
+	if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+		return similarityOf(f)
+	}
+	return Similarity{}
+}
+
+// Resolve returns the similarity to use, 0 when the setting is off.
+func (t Similarity) Resolve(def float64) float64 {
+	if !t.On {
+		return 0
+	}
+	if t.Value == 0 {
+		return def
+	}
+	return t.Value
+}
+
+func envTruthy(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
+// QuotaConfig holds the [quota] block.
+type QuotaConfig struct {
+	MaxMemories  int      `toml:"max_memories"`
+	Policy       string   `toml:"policy"`   // reject | decay | lru
+	Headroom     float64  `toml:"headroom"` // default 0.9
+	ProtectTypes []string `toml:"protect_types"`
+}
+
+// readKey resolves the encryption key: AI_HOUKAI_KEY, else the file named by
+// AI_HOUKAI_KEY_FILE, else keyFile from the config. "" when none is set.
+func readKey(keyFile string) (string, error) { return encrypt.ReadKey(keyFile) }
 
 // MaintenanceConfig holds the [maintenance] config block.
 type MaintenanceConfig struct {
@@ -87,6 +200,15 @@ type MaintenanceConfig struct {
 	// on the same tick as the TTL purge (mirrors Python's trash_ttl_days).
 	// 0 disables retention — the trash then keeps everything forever.
 	TrashTTLDays float64 `toml:"trash_ttl_days"`
+
+	// LinksReindex indexes incoming links once, on the first tick that finds
+	// them unindexed.
+	LinksReindex bool `toml:"links_reindex"`
+	// BackupEverySecs backs up the whole store on a schedule; < 0 (default) =
+	// off. BackupKeep is how many backups stay; BackupDir where they go.
+	BackupEverySecs int    `toml:"backup_every_secs"`
+	BackupKeep      int    `toml:"backup_keep"`
+	BackupDir       string `toml:"backup_dir"`
 }
 
 // MaintPaths returns the resolved (per-store) state, pid and log paths, defaulting to files
@@ -122,6 +244,8 @@ type MaintenanceDecayConfig struct {
 	MinScore        float32  `toml:"min_score"`
 	ProtectTypes    []string `toml:"protect_types"`
 	FrequencyWeight float32  `toml:"frequency_weight"`
+	// UtilityWeight is how much feedback counts in decay (0 = off).
+	UtilityWeight float32 `toml:"utility_weight"`
 }
 
 func defaultConfig() Config {
@@ -153,7 +277,13 @@ func defaultConfig() Config {
 			ReflectEverySecs: 604_800, // 7d, matching Python's reflect_every
 			PurgeEverySecs:   86_400,  // 24h, matching Python's purge_every
 			TrashTTLDays:     30,      // matching Python's trash_ttl_days
+			LinksReindex:     true,
+			BackupEverySecs:  -1,
+			BackupKeep:       7,
+			BackupDir:        filepath.Join(home, ".ai_houkai", "backups"),
 		},
+		Quota:   QuotaConfig{Policy: "reject", Headroom: 0.9, ProtectTypes: []string{"procedural"}},
+		Privacy: "off",
 	}
 }
 
@@ -231,6 +361,58 @@ func ResolveConfig(storePath, collection string) Config {
 	if v := os.Getenv("AI_HOUKAI_SUMMARIZER"); v != "" {
 		cfg.Summarizer = v
 	}
+
+	if v := os.Getenv("AI_HOUKAI_MAX_MEMORIES"); v != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			cfg.Quota.MaxMemories = n
+		} else {
+			log.Printf("ai-houkai: AI_HOUKAI_MAX_MEMORIES=%q is not a number; ignored", v)
+		}
+	}
+	if v := os.Getenv("AI_HOUKAI_QUOTA_POLICY"); v != "" {
+		cfg.Quota.Policy = strings.ToLower(strings.TrimSpace(v))
+	}
+	if v := os.Getenv("AI_HOUKAI_PRIVACY"); v != "" {
+		cfg.Privacy = v
+	}
+	cfg.Privacy = strings.ToLower(strings.TrimSpace(cfg.Privacy))
+	if cfg.Privacy == "" {
+		cfg.Privacy = "off"
+	}
+	if v := os.Getenv("AI_HOUKAI_PII_KINDS"); v != "" {
+		cfg.PIIKinds = []string{} // not nil, which would mean the default kinds
+		for _, k := range strings.Split(v, ",") {
+			if k = strings.TrimSpace(k); k != "" {
+				cfg.PIIKinds = append(cfg.PIIKinds, k)
+			}
+		}
+	}
+	if v := os.Getenv("AI_HOUKAI_FEEDBACK_LOG_QUERIES"); v != "" {
+		cfg.FeedbackLogQueries = envTruthy(v)
+	}
+	if v := os.Getenv("AI_HOUKAI_CORECALL"); v != "" {
+		cfg.Corecall = envTruthy(v)
+	}
+	if v := os.Getenv("AI_HOUKAI_GAP_RESOLVE"); v != "" {
+		cfg.GapResolve = similarityFromEnv(v)
+	}
+	if v := os.Getenv("AI_HOUKAI_GAP_ON_MISS"); v != "" {
+		cfg.GapOnMiss = similarityFromEnv(v)
+	}
+	if v := os.Getenv("AI_HOUKAI_IMPLICIT_FEEDBACK"); v != "" {
+		cfg.ImplicitFeedback = envTruthy(v)
+	}
+	cfg.Scope = memory.Scope{
+		OwnerID:   strings.TrimSpace(os.Getenv("AI_HOUKAI_OWNER_ID")),
+		AgentID:   strings.TrimSpace(os.Getenv("AI_HOUKAI_AGENT_ID")),
+		SessionID: strings.TrimSpace(os.Getenv("AI_HOUKAI_SESSION_ID")),
+	}
+	if key, err := readKey(cfg.KeyFile); err != nil {
+		cfg.KeyError = err.Error()
+	} else {
+		cfg.EncryptionKey = key
+	}
+	cfg.Maintenance.BackupDir = expandHome(cfg.Maintenance.BackupDir)
 
 	// CLI flag overrides (empty string = not set).
 	if storePath != "" {

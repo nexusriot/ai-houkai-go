@@ -75,7 +75,32 @@ type Memory struct {
 	FactSubject   string `json:"fact_subject,omitempty"`
 	FactPredicate string `json:"fact_predicate,omitempty"`
 	FactObject    string `json:"fact_object,omitempty"`
+	// FbPos / FbNeg are the weight of what was said for and against recalling
+	// this memory, as of FbAt (see feedback.go). All 0 = nobody said.
+	FbPos float64 `json:"fb_pos"`
+	FbNeg float64 `json:"fb_neg"`
+	FbAt  float64 `json:"fb_at"`
+	// OwnerID / AgentID / SessionID say whose this is (see Scope). All "" =
+	// nobody's in particular, which is also how a row written before the
+	// fields existed reads.
+	OwnerID   string `json:"owner_id,omitempty"`
+	AgentID   string `json:"agent_id,omitempty"`
+	SessionID string `json:"session_id,omitempty"`
+
+	// linksIn is who points at the memory, as its row listed it when read;
+	// with linksInOverflow there were too many to list. An index over the
+	// links of other rows (linkindex.go), not part of the record: it is
+	// neither written back from here, nor in a snapshot, nor compared.
+	linksIn         string
+	linksInOverflow bool
 }
+
+// Utility is how likely the memory is to help, from 0 to 1, by the feedback
+// on it; 0.5 without any.
+func (m Memory) Utility() float64 { return (m.FbPos + 1) / (m.FbPos + m.FbNeg + 2) }
+
+// Scope returns whose the memory is.
+func (m Memory) Scope() Scope { return Scope{m.OwnerID, m.AgentID, m.SessionID} }
 
 // NoChunk is the ChunkIndex of a memory that is not part of a tracked source.
 const NoChunk = -1
@@ -184,6 +209,15 @@ type HybridWeights struct {
 	// core signals like PolarityWeight; 0 (default) disables the graph channel
 	// so scoring is byte-identical to before. See graphSpread.
 	Graph float32
+	// GraphDamping and GraphIters are how the graph term spreads: the share of
+	// a memory's relevance passed on to what it is linked with at each step,
+	// and how many steps are taken. Without effect while Graph is 0; a zero
+	// here means the default, 0.85 and 1. One long step, as measured on the
+	// multi-hop questions of the eval fixture: further steps hand the
+	// relevance on to memories two links away and blur whom it came from.
+	// (These were once fixed at 0.5 and 3.)
+	GraphDamping float32
+	GraphIters   int
 	// RecencyBasis selects which timestamp the recency term measures:
 	// "created" (default) scores by how recently the fact was learned — stable
 	// across recalls; "accessed" scores by how recently it was retrieved
@@ -192,13 +226,28 @@ type HybridWeights struct {
 	// 0 (default) disables the signal.
 	Entity       float32
 	RecencyBasis string
+	// Utility is how much feedback on a memory counts (see feedback.go): up to
+	// this much more for one that helped, as much less for one that did not,
+	// nothing for one nobody rated. 0 (default) disables the channel.
+	Utility float32
 }
 
 func DefaultWeights() HybridWeights {
 	return HybridWeights{
 		Cosine: 0.55, Lexical: 0.20, Recency: 0.15, Importance: 0.10,
 		PolarityWeight: 0.05, RecencyBasis: "created",
+		GraphDamping: DefaultGraphDamping, GraphIters: DefaultGraphIters,
 	}
+}
+
+// GraphWeights is the default profile with the graph term at the weight
+// measured to help where answers sit one link from the memory a question
+// matches (DESIGN.md "Retrieval Evaluation"). Not the default: it rests on the
+// links being good ones.
+func GraphWeights() HybridWeights {
+	w := DefaultWeights()
+	w.Graph = 0.15
+	return w
 }
 
 type ExpandSpec struct {
@@ -349,6 +398,13 @@ func MetadataToMemory(id, text string, meta map[string]string) Memory {
 	m.FactSubject = meta["fact_subject"]
 	m.FactPredicate = meta["fact_predicate"]
 	m.FactObject = meta["fact_object"]
+	m.FbPos, _ = strconv.ParseFloat(meta["fb_pos"], 64)
+	m.FbNeg, _ = strconv.ParseFloat(meta["fb_neg"], 64)
+	m.FbAt, _ = strconv.ParseFloat(meta["fb_at"], 64)
+	m.OwnerID = meta["owner_id"]
+	m.AgentID = meta["agent_id"]
+	m.SessionID = meta["session_id"]
+	m.linksIn, m.linksInOverflow = meta[metaLinksIn], meta[metaLinksInOverflow] == "true"
 	return m
 }
 
@@ -359,7 +415,7 @@ func MemoryToMetadata(m Memory) map[string]string {
 	if len(m.Tags) > 0 {
 		tags = strings.Join(m.Tags, ",")
 	}
-	return map[string]string{
+	meta := map[string]string{
 		"type":          string(m.Type),
 		"tags":          tags,
 		"importance":    fmt.Sprintf("%f", m.Importance),
@@ -385,6 +441,17 @@ func MemoryToMetadata(m Memory) map[string]string {
 		"fact_predicate": m.FactPredicate,
 		"fact_object":    m.FactObject,
 	}
+	// Only when set: a row nobody gave feedback on, or an unscoped one, is
+	// stored exactly as it was before the fields existed.
+	if m.FbPos != 0 || m.FbNeg != 0 || m.FbAt != 0 {
+		meta["fb_pos"] = strconv.FormatFloat(m.FbPos, 'f', -1, 64)
+		meta["fb_neg"] = strconv.FormatFloat(m.FbNeg, 'f', -1, 64)
+		meta["fb_at"] = fmt.Sprintf("%f", m.FbAt)
+	}
+	for k, v := range m.Scope().AsMap() {
+		meta[k] = v
+	}
+	return meta
 }
 
 // TrustOrDefault normalises the zero value to "trusted", so a caller
@@ -413,7 +480,7 @@ func (m Memory) ToDict() map[string]any {
 	for i, l := range m.Links {
 		links[i] = map[string]any{"to": l.To, "rel": l.Rel}
 	}
-	return map[string]any{
+	d := map[string]any{
 		"id":            m.ID,
 		"text":          m.Text,
 		"type":          string(m.Type),
@@ -440,7 +507,14 @@ func (m Memory) ToDict() map[string]any {
 		"fact_subject":   m.FactSubject,
 		"fact_predicate": m.FactPredicate,
 		"fact_object":    m.FactObject,
+		"fb_pos":         m.FbPos,
+		"fb_neg":         m.FbNeg,
+		"fb_at":          m.FbAt,
 	}
+	for k, v := range m.Scope().AsMap() {
+		d[k] = v
+	}
+	return d
 }
 
 // MemoryFromDict rehydrates a Memory from a ToDict() / journal payload.
@@ -536,6 +610,12 @@ func MemoryFromDict(d map[string]any) Memory {
 		FactSubject:   asString(d["fact_subject"]),
 		FactPredicate: asString(d["fact_predicate"]),
 		FactObject:    asString(d["fact_object"]),
+		FbPos:         asFloat(d["fb_pos"]),
+		FbNeg:         asFloat(d["fb_neg"]),
+		FbAt:          asFloat(d["fb_at"]),
+		OwnerID:       asString(d["owner_id"]),
+		AgentID:       asString(d["agent_id"]),
+		SessionID:     asString(d["session_id"]),
 	}
 }
 

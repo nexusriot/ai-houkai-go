@@ -1,11 +1,12 @@
 package installer
 
-// Claude Code lifecycle hooks: save session checkpoints and offer remembered
-// context without the model having to decide to.
+// Lifecycle hooks: save session checkpoints and offer remembered context
+// without the model having to decide to. Claude Code's are here, with what
+// Cursor's share; OpenCode has a plugin instead (opencode_hooks.go).
 //
-// settings.json is the user's own file, so it is edited as an ordered object
-// whose foreign values stay raw: their key order, numbers and escapes survive,
-// and only entries that run our binary are ever added or removed.
+// A hooks file is the user's own, so it is edited as an ordered object whose
+// foreign values stay raw: their key order, numbers and escapes survive, and
+// only entries that run our binary are ever added or removed.
 
 import (
 	"bytes"
@@ -15,18 +16,24 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
+
+	"github.com/nexusriot/ai-houkai-go/internal/hooks"
 )
 
 // ClaudeProjectSettingsPath is the project-scoped settings.json location.
 var ClaudeProjectSettingsPath = filepath.Join(".claude", "settings.json")
 
-// hookEvents maps each Claude Code event to the ai-houkai-hook event and the
-// seconds it may run before being killed.
-var hookEvents = []struct {
+// hookEvent is a client's event, the ai-houkai-hook event it runs, and the
+// seconds that may take before it is killed.
+type hookEvent struct {
 	event, name string
 	timeout     int
-}{
+}
+
+// hookEvents are Claude Code's.
+var hookEvents = []hookEvent{
 	{"Stop", "stop", 10},
 	{"SessionEnd", "session-end", 10},
 	{"PreCompact", "pre-compact", 30},
@@ -61,56 +68,112 @@ func (i ClaudeCodeInstaller) hookGroupFor(name string, timeout int) hookGroup {
 	}}}
 }
 
-// InstallHooks adds the lifecycle hooks to settings.json. It replaces an
-// earlier install and leaves every other hook alone. Returns the file written.
-func (i ClaudeCodeInstaller) InstallHooks() (string, error) {
-	path := expandHome(i.HooksPath)
-	settings, err := loadObject(path)
+// hooksFile is our entries in the "hooks" object of a client's JSON file.
+// Others' entries stay where they are: ours are appended, recognised by the
+// command they run, and taken out again without a trace.
+type hooksFile struct {
+	path string
+	// grouped says that entries are wrapped in groups with a matcher, as
+	// Claude Code has them; Cursor lists them directly.
+	grouped bool
+	// defaults are top-level keys the client requires, added only when absent.
+	defaults []jsonMember
+}
+
+// install puts entry(e) for each of events in place of an earlier install.
+func (f hooksFile) install(events []hookEvent, entry func(hookEvent) any) error {
+	settings, err := loadObject(f.path)
 	if err != nil {
-		return path, err
+		return err
 	}
-	if settings, _, err = withoutOurHooks(settings, path); err != nil {
-		return path, err
+	if settings, _, err = f.withoutOurs(settings); err != nil {
+		return err
+	}
+	var missing jsonObject
+	for _, d := range f.defaults {
+		if _, ok := settings.get(d.key); !ok {
+			missing = append(missing, d)
+		}
+	}
+	settings = append(missing, settings...)
+	var hooks jsonObject
+	if raw, ok := settings.get("hooks"); ok {
+		if err := json.Unmarshal(raw, &hooks); err != nil {
+			return err
+		}
+	}
+	for _, e := range events {
+		var listed []json.RawMessage
+		if raw, ok := hooks.get(e.event); ok {
+			if err := json.Unmarshal(raw, &listed); err != nil {
+				return err
+			}
+		}
+		ours, err := marshalRaw(entry(e))
+		if err != nil {
+			return err
+		}
+		if err := hooks.set(e.event, append(listed, ours)); err != nil {
+			return err
+		}
+	}
+	if err := settings.set("hooks", hooks); err != nil {
+		return err
+	}
+	return writeJSONFile(f.path, settings)
+}
+
+// remove undoes install; false when there was nothing to remove.
+func (f hooksFile) remove() (bool, error) {
+	settings, err := loadObject(f.path)
+	if err != nil {
+		return false, err
+	}
+	settings, changed, err := f.withoutOurs(settings)
+	if err != nil || !changed {
+		return false, err
+	}
+	return true, writeJSONFile(f.path, settings)
+}
+
+// status reports which of events run our hook, and whether binary can be run.
+func (f hooksFile) status(events []hookEvent, binary string) HookStatus {
+	st := HookStatus{Path: f.path}
+	st.Binary, st.BinaryFound = findBinary(binary)
+	settings, err := loadObject(st.Path)
+	if err != nil {
+		st.Err = err
+		return st
 	}
 	var hooks jsonObject
 	if raw, ok := settings.get("hooks"); ok {
 		if err := json.Unmarshal(raw, &hooks); err != nil {
-			return path, err
+			st.Err = hooksLayoutError(st.Path)
+			return st
 		}
 	}
-	for _, e := range hookEvents {
-		var groups []json.RawMessage
-		if raw, ok := hooks.get(e.event); ok {
-			if err := json.Unmarshal(raw, &groups); err != nil {
-				return path, err
-			}
-		}
-		ours, err := marshalRaw(i.hookGroupFor(e.name, e.timeout))
-		if err != nil {
-			return path, err
-		}
-		if err := hooks.set(e.event, append(groups, ours)); err != nil {
-			return path, err
+	for _, e := range events {
+		raw, _ := hooks.get(e.event)
+		if bytes.Contains(raw, []byte(HookBinary)) {
+			st.Installed = append(st.Installed, e.event)
+		} else {
+			st.Missing = append(st.Missing, e.event)
 		}
 	}
-	if err := settings.set("hooks", hooks); err != nil {
-		return path, err
-	}
-	return path, writeJSONFile(path, settings)
+	return st
+}
+
+// InstallHooks adds the lifecycle hooks to settings.json. It replaces an
+// earlier install and leaves every other hook alone. Returns the file written.
+func (i ClaudeCodeInstaller) InstallHooks() (string, error) {
+	path := expandHome(i.HooksPath)
+	return path, hooksFile{path: path, grouped: true}.install(hookEvents,
+		func(e hookEvent) any { return i.hookGroupFor(e.name, e.timeout) })
 }
 
 // RemoveHooks undoes InstallHooks; false when there was nothing to remove.
 func (i ClaudeCodeInstaller) RemoveHooks() (bool, error) {
-	path := expandHome(i.HooksPath)
-	settings, err := loadObject(path)
-	if err != nil {
-		return false, err
-	}
-	settings, changed, err := withoutOurHooks(settings, path)
-	if err != nil || !changed {
-		return false, err
-	}
-	return true, writeJSONFile(path, settings)
+	return hooksFile{path: expandHome(i.HooksPath), grouped: true}.remove()
 }
 
 // PrintHooks prints the hooks block for manual pasting.
@@ -124,56 +187,56 @@ func (i ClaudeCodeInstaller) PrintHooks() {
 	fmt.Println(string(b))
 }
 
-// HookStatus reports which lifecycle hooks a settings.json registers.
+// HookStatus reports which lifecycle hooks a client's file registers.
 type HookStatus struct {
 	Path        string
-	Installed   []string // Claude Code events that run our hook
+	Installed   []string // the client's events that run our hook
 	Missing     []string // the ones that do not
 	Binary      string
 	BinaryFound bool
-	Err         error // settings.json could not be read
+	Err         error // the file could not be read, or is not ours to read
+	// Plugin says that the hooks are one file of ours and not entries in the
+	// client's: Installed names it, and Stale says that an install now would
+	// write something else.
+	Plugin, Stale bool
+	// Notes are what the user should know about hooks in this client, each a
+	// line that says how much it matters: "info ..." or "warn ...".
+	Notes []string
 }
 
 // OK reports a complete install whose binary can be run.
 func (s HookStatus) OK() bool {
-	return s.Err == nil && len(s.Missing) == 0 && s.BinaryFound
+	return s.Err == nil && len(s.Installed) > 0 && len(s.Missing) == 0 && !s.Stale && s.BinaryFound
 }
 
 // VerifyHooks checks the hook registrations and that the binary is reachable.
 func (i ClaudeCodeInstaller) VerifyHooks() HookStatus {
-	st := HookStatus{Path: expandHome(i.HooksPath)}
-	st.Binary, st.BinaryFound = findBinary(i.hookCommand())
-	settings, err := loadObject(st.Path)
-	if err != nil {
-		st.Err = err
-		return st
+	return hooksFile{path: expandHome(i.HooksPath), grouped: true}.status(hookEvents, i.hookCommand())
+}
+
+// unsupportedIngest is what to say where ingest_transcript, which needs a
+// transcript file in a format we read, is asked of a client that has none.
+func unsupportedIngest(client string) []string {
+	cfg, err := hooks.LoadConfig()
+	switch {
+	case err != nil:
+		return []string{"warn " + err.Error()}
+	case cfg.IngestTranscript:
+		return []string{"warn [hooks] ingest_transcript has no effect in " + client +
+			": only checkpoints are saved"}
 	}
-	var hooks jsonObject
-	if raw, ok := settings.get("hooks"); ok {
-		if err := json.Unmarshal(raw, &hooks); err != nil {
-			st.Err = hooksLayoutError(st.Path)
-			return st
-		}
-	}
-	for _, e := range hookEvents {
-		raw, _ := hooks.get(e.event)
-		if bytes.Contains(raw, []byte(HookBinary)) {
-			st.Installed = append(st.Installed, e.event)
-		} else {
-			st.Missing = append(st.Missing, e.event)
-		}
-	}
-	return st
+	return nil
 }
 
 func hooksLayoutError(path string) error {
 	return fmt.Errorf("%s: \"hooks\" does not have the expected layout — fix it, then re-run", path)
 }
 
-// withoutOurHooks returns settings minus every entry that runs our hook, and
+// withoutOurs returns settings minus every entry that runs our hook, and
 // minus any list or object that held nothing else. An unknown shape is an
 // error: better than rewriting a file we do not understand.
-func withoutOurHooks(settings jsonObject, path string) (jsonObject, bool, error) {
+func (f hooksFile) withoutOurs(settings jsonObject) (jsonObject, bool, error) {
+	path := f.path
 	raw, ok := settings.get("hooks")
 	if !ok || isNull(raw) {
 		return settings, false, nil
@@ -190,7 +253,12 @@ func withoutOurHooks(settings jsonObject, path string) (jsonObject, bool, error)
 		}
 		out := make([]json.RawMessage, 0, len(groups))
 		for _, group := range groups {
-			rest, removed, err := groupWithoutOurs(group)
+			rest, removed, err := group, false, error(nil)
+			if f.grouped {
+				rest, removed, err = groupWithoutOurs(group)
+			} else if isOurHook(group) {
+				rest, removed = nil, true
+			}
 			if err != nil {
 				return nil, false, err
 			}
@@ -373,6 +441,45 @@ func loadObject(path string) (jsonObject, error) {
 	}
 	var out jsonObject
 	return out, json.Unmarshal(data, &out)
+}
+
+// joinCommand is args as one command line for the platform's shell.
+func joinCommand(args []string) string {
+	quote := shellQuote
+	if runtime.GOOS == "windows" {
+		quote = windowsQuote
+	}
+	quoted := make([]string, len(args))
+	for i, arg := range args {
+		quoted[i] = quote(arg)
+	}
+	return strings.Join(quoted, " ")
+}
+
+// windowsQuote quotes s as the C runtime's argument parser reads it: a
+// backslash is literal unless a double quote follows.
+func windowsQuote(s string) string {
+	if s != "" && !strings.ContainsAny(s, " \t\"") {
+		return s
+	}
+	var b strings.Builder
+	b.WriteByte('"')
+	slashes := 0
+	for _, r := range s {
+		switch r {
+		case '\\':
+			slashes++
+		case '"':
+			b.WriteString(strings.Repeat(`\`, slashes+1))
+			slashes = 0
+		default:
+			slashes = 0
+		}
+		b.WriteRune(r)
+	}
+	b.WriteString(strings.Repeat(`\`, slashes))
+	b.WriteByte('"')
+	return b.String()
 }
 
 var shellSafe = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./-]+$`)

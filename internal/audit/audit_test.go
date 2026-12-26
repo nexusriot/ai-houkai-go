@@ -140,8 +140,8 @@ func TestPlantedProblemsAreFound(t *testing.T) {
 
 func TestAnEmptyStoreHasNothingToSay(t *testing.T) {
 	found := open(t).audit()
-	if len(found) != 12 {
-		t.Errorf("%d checks, want 12", len(found))
+	if len(found) != 14 {
+		t.Errorf("%d checks, want 14", len(found))
 	}
 	for name, c := range found {
 		if c.Status != NotUsed {

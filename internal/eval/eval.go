@@ -12,6 +12,7 @@ package eval
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"sort"
 	"time"
@@ -38,6 +39,8 @@ type RecallOpts struct {
 	ExpandRerank   bool
 	// Entity is the shared-name weight (hybrid only).
 	Entity *float32
+	// Utility is the feedback weight (hybrid only).
+	Utility *float32
 	// Type, Tag and Source filter the recalled memories.
 	Type   string
 	Tag    string
@@ -181,7 +184,8 @@ func GradedNDCGAtK(retrieved []string, judgments map[string]int, k int) float64 
 
 // Case is one query and what the right answer to it is: RelevantIDs (binary
 // relevance), Judgments (graded 0..MaxGrade; 1 or higher counts as relevant),
-// or ExpectNoResults (the correct answer is an empty list).
+// Spans (binary relevance, named by source and text; Resolve turns them into
+// RelevantIDs), or ExpectNoResults (the correct answer is an empty list).
 //
 // K and Mode are zero / empty by default so they fall back to Evaluate's
 // defaults; set them per case only to override. The filters below them win
@@ -194,6 +198,7 @@ type Case struct {
 	Judgments       map[string]int `json:"judgments,omitempty"`
 	ExpectNoResults bool           `json:"expect_no_results,omitempty"`
 	Tags            []string       `json:"tags,omitempty"`
+	Spans           []Span         `json:"spans,omitempty"`
 
 	MinCosine *float32 `json:"min_cosine,omitempty"`
 	Type      string   `json:"type,omitempty"`
@@ -306,6 +311,15 @@ func (r Result) Metrics() Metrics {
 	return m
 }
 
+// Rounded returns the result with its averages rounded to places decimals.
+func (r Result) Rounded(places int) Result {
+	scale := math.Pow(10, float64(places))
+	for _, v := range []*float64{&r.RecallAtK, &r.PrecisionAtK, &r.MRR, &r.MAP, &r.NDCGAtK, &r.HitRateAtK} {
+		*v = math.Round(*v*scale) / scale
+	}
+	return r
+}
+
 // Options configures a run.
 type Options struct {
 	DefaultK    int    // default 5
@@ -345,6 +359,10 @@ func Evaluate(ctx context.Context, store Recaller, cases []Case, opts Options) (
 			mode = opts.DefaultMode
 		}
 		ksUsed[k] = true
+		if len(c.Spans) > 0 && len(c.RelevantIDs) == 0 {
+			// Scored as it stands, the case would be a zero nobody asked for.
+			return Result{}, fmt.Errorf("case '%s': its spans were not resolved against a store", c.Query)
+		}
 
 		started := time.Now()
 		hits, err := store.Recall(ctx, c.Query, k, c.recallOpts(opts.Recall, mode))

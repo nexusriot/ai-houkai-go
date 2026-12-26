@@ -1,6 +1,7 @@
 package timeparse
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -79,5 +80,14 @@ func TestParseISODatetimeZ(t *testing.T) {
 func TestParseInvalid(t *testing.T) {
 	if _, _, err := Parse("not-a-time"); err == nil {
 		t.Error("expected error for garbage input")
+	}
+}
+
+func TestATimeHasToBeAMoment(t *testing.T) {
+	for _, value := range []string{"nan", "NaN", "inf", "-inf", "+Infinity", "1e999", "-1e999",
+		strings.Repeat("9", 400), strings.Repeat("9", 400) + "d"} {
+		if ts, ok, err := Parse(value); err == nil || ok || !strings.Contains(err.Error(), "invalid timestamp") {
+			t.Errorf("%.20q: ts=%v ok=%v err=%v", value, ts, ok, err)
+		}
 	}
 }

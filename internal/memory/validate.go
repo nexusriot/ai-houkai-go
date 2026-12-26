@@ -29,10 +29,11 @@ type ValidationError struct{ Msg string }
 func (e *ValidationError) Error() string { return e.Msg }
 
 // IsValidationError reports whether err (or anything it wraps) is a
-// ValidationError.
+// ValidationError or a scope error.
 func IsValidationError(err error) bool {
 	var ve *ValidationError
-	return errors.As(err, &ve)
+	// A scope that cannot be used is the caller's mistake as well.
+	return errors.As(err, &ve) || errors.Is(err, ErrScope)
 }
 
 func validationErrorf(format string, args ...any) error {
@@ -64,6 +65,9 @@ func validateChoice(value string, allowed []string, param string) error {
 //     contains a space is ordinary and stays legal.
 func validateTags(tags []string) error {
 	for _, t := range tags {
+		if err := encodable(t, "tag"); err != nil {
+			return err
+		}
 		if strings.Contains(t, ",") {
 			return validationErrorf(
 				"tags must not contain commas — got %q (tags are stored as a comma-joined string)", t)
@@ -117,8 +121,11 @@ func resolveValidity(validFrom, validUntil *float64) (float64, float64, error) {
 	if validUntil != nil {
 		vu = *validUntil
 	}
-	if !isInstant(vf) || !isInstant(vu) {
-		return 0, 0, validationErrorf("valid_from / valid_until must be finite and >= 0")
+	if err := errors.Join(finite(vf, "valid_from"), finite(vu, "valid_until")); err != nil {
+		return 0, 0, err
+	}
+	if vf < 0 || vu < 0 {
+		return 0, 0, validationErrorf("valid_from / valid_until must be >= 0")
 	}
 	if vf != 0 && vu != 0 && vu <= vf {
 		return 0, 0, validationErrorf(

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -19,9 +20,11 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nexusriot/ai-houkai-go/internal/embed"
+	"github.com/nexusriot/ai-houkai-go/internal/encrypt"
 	"github.com/nexusriot/ai-houkai-go/internal/entities"
 	"github.com/nexusriot/ai-houkai-go/internal/inflight"
 	"github.com/nexusriot/ai-houkai-go/internal/sanitize"
+	"github.com/nexusriot/ai-houkai-go/internal/sidecar"
 	"github.com/nexusriot/ai-houkai-go/internal/vector"
 )
 
@@ -76,6 +79,45 @@ type StoreConfig struct {
 	// AllowEmbedderMismatch continues, with a warning, when the collection was
 	// written by another embedding model.
 	AllowEmbedderMismatch bool
+
+	// Scope binds the store to an owner, agent and session: it stamps what it
+	// writes and sees only what matches. The zero value is no scope.
+	Scope Scope
+
+	// MaxMemories caps the collection; 0 = no cap. QuotaPolicy says what a
+	// write that does not fit does: "reject" (default), "decay" or "lru".
+	// QuotaHeadroom (default 0.9) is how far below the cap an eviction goes.
+	MaxMemories          int
+	QuotaPolicy          string
+	QuotaHeadroom        float64
+	QuotaProtectTypes    []string
+	QuotaDecayRate       float32
+	QuotaFrequencyWeight float32
+	QuotaUtilityWeight   float32
+
+	// Privacy is the privacy tier: "off" (default), "tag" or "redact".
+	// PIIKinds lists the kinds looked for; nil = the default kinds.
+	Privacy  string
+	PIIKinds []string
+	// EncryptionKey seals the journal and exported archives; "" = plain. It is
+	// a generated key or a passphrase, as read from AI_HOUKAI_KEY or a key file.
+	EncryptionKey string
+
+	// FeedbackLogQueries keeps the question a piece of feedback was about.
+	FeedbackLogQueries bool
+	// Corecall counts which memories a recall returns together (it writes on
+	// a read, so it is off by default).
+	Corecall bool
+	// GapThreshold closes an open gap by itself when a new memory is at least
+	// this similar to its question; 0 = off. GapOnMiss opens a gap when a
+	// recall shows nothing at least this similar to the query; 0 = off.
+	GapThreshold float64
+	GapOnMiss    float64
+	// ImplicitFeedback draws weak feedback from what an agent does with a
+	// recall's results. KeepRecallsOnDisk keeps what was shown in a sidecar,
+	// for surfaces that are a new process per call (the CLI).
+	ImplicitFeedback  bool
+	KeepRecallsOnDisk bool
 }
 
 func DefaultStoreConfig(path, collection string) StoreConfig {
@@ -90,13 +132,39 @@ func DefaultStoreConfig(path, collection string) StoreConfig {
 		JournalEnabled:    true,
 		JournalRotateMB:   64,
 		JournalKeepDays:   90,
+		QuotaPolicy:       "reject",
+		QuotaHeadroom:     0.9,
+		Privacy:           "off",
 	}
 }
 
 // MemoryStore is the main interface to stored memories.
+//
+// It is a view: what it sees and stamps is said by cfg.Scope, and everything
+// else (the backend, the locks, the caches, the counters) is the one
+// storeShared every view of a store points at. Scoped makes a narrower view.
 type MemoryStore struct {
+	*storeShared
+
+	// backend is the only way to the rows: the gateway (guard.go), and within
+	// a scope a filter over it (scopeview.go). unscoped is the gateway alone,
+	// for the store's own bookkeeping.
+	backend  vector.Backend
+	unscoped vector.Backend
+	cfg      StoreConfig
+	// journal shows a scope only what happened inside it.
+	journal *Journal
+	actor   string
+}
+
+// storeShared is what every view of one store has in common.
+type storeShared struct {
 	rawBackend vector.Backend // the unguarded backend, for optional interfaces
 	marker     string         // this process's in-flight marker for the collection
+	// writeLockPath is the lock every write shares (see gateway.go).
+	writeLockPath string
+	links         linkIndex
+	linksSeen     linkCache
 
 	readOnly      atomic.Bool
 	pinnedChanged atomic.Bool
@@ -113,12 +181,10 @@ type MemoryStore struct {
 	registryStamp int64
 	registry      *entities.Registry
 
-	backend  vector.Backend
 	embedder embed.Embedder
 	queries  queryCache
-	cfg      StoreConfig
-	journal  *Journal
-	actor    string
+	privacy  privacyTier
+	cipher   *encrypt.Cipher // seals exported archives; nil without a key
 
 	// Process-local runtime metrics (not persisted; reset on restart). Guarded
 	// by metricMu since HTTP/MCP handlers may call the store concurrently.
@@ -129,29 +195,47 @@ type MemoryStore struct {
 	recallTotalS  float64
 	recallMaxS    float64
 	recallSamples []float64 // bounded ring of recent recall latencies (seconds)
+	stageLatency  map[string]*stageStat
 
 	// Cached last-ready readiness() result (see the cacheTTL arg on Readiness).
 	readinessMu     sync.Mutex
 	readinessTS     time.Time
 	readinessResult map[string]any
+	probeInflight   *probeRun
+
+	corecall corecallCounts
+	implicit implicitState
 }
 
 // NewMemoryStore creates a new store backed by the given vector backend + embedder.
+//
+// It cannot say no, so it panics where OpenMemoryStore returns an error: the
+// journal is encrypted and cfg.EncryptionKey does not open it. A caller that
+// sets a key, or opens stores it did not make, uses OpenMemoryStore.
 func NewMemoryStore(backend vector.Backend, embedder embed.Embedder, cfg StoreConfig) *MemoryStore {
+	s, err := OpenMemoryStore(backend, embedder, cfg)
+	if err != nil {
+		panic("ai-houkai: " + err.Error())
+	}
+	return s
+}
+
+func newMemoryStore(backend vector.Backend, embedder embed.Embedder, cfg StoreConfig) *MemoryStore {
 	if cfg.Actor == "" {
 		cfg.Actor = "lib"
 	}
-	s := &MemoryStore{
-		backend: backend, embedder: embedder, cfg: cfg, actor: cfg.Actor,
+	s := &MemoryStore{cfg: cfg, actor: cfg.Actor, storeShared: &storeShared{
+		rawBackend: backend, embedder: embedder,
 		metricStarted: time.Now(),
 		metricCalls: map[string]int{
 			"remember": 0, "recall": 0, "forget": 0, "edit": 0, "supersede": 0,
 			"link": 0, "unlink": 0, "restore": 0, "purge_expired": 0,
 			"export": 0, "import": 0,
 		},
-	}
-	s.rawBackend, s.backend = backend, &guardedBackend{Backend: backend, s: s}
+	}}
+	s.privacy = tierOf(cfg)
 	s.marker = inflight.Marker(cfg.Path, cfg.Collection)
+	s.writeLockPath = sidecar.WriteLockPath(cfg.Path, cfg.Collection)
 	s.allowMismatch = cfg.AllowEmbedderMismatch || os.Getenv("AI_HOUKAI_ALLOW_EMBEDDER_MISMATCH") == "1"
 	s.lastExit = "clean"
 	if cfg.ReadOnly {
@@ -178,6 +262,7 @@ func NewMemoryStore(backend vector.Backend, embedder embed.Embedder, cfg StoreCo
 		scope := sha256.Sum256([]byte(storePath + "\x00" + cfg.Collection))
 		s.journal.Scope = hex.EncodeToString(scope[:])
 	}
+	s.bindScope()
 	return s
 }
 
@@ -220,7 +305,7 @@ func (s *MemoryStore) journalEntry(op, id string, before, after, meta map[string
 	}
 	s.journal.Append(JournalEntry{
 		TS: nowFloat(), Op: op, Actor: s.actor, ID: id,
-		Before: before, After: after, Meta: meta,
+		Before: before, After: after, Meta: s.scopeMeta(meta),
 	})
 }
 
@@ -234,6 +319,9 @@ func (s *MemoryStore) buildMemory(text string, opts RememberOpts) (Memory, error
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return Memory{}, validationErrorf("text must be a non-empty string")
+	}
+	if err := errors.Join(encodable(text, "text"), encodable(opts.Source, "source")); err != nil {
+		return Memory{}, err
 	}
 	if opts.Type == "" {
 		opts.Type = Semantic
@@ -252,6 +340,13 @@ func (s *MemoryStore) buildMemory(text string, opts RememberOpts) (Memory, error
 			return Memory{}, err
 		}
 	}
+	// Before anything is made of the text: its hash, entities and vector are
+	// all of what is stored.
+	text, tags, err := s.private(text, opts.Tags)
+	if err != nil {
+		return Memory{}, err
+	}
+	opts.Tags = tags
 
 	// Expiry: absolute epoch (ExpiresAt) or relative (TTLSeconds from now).
 	// nil / 0 means "never expires". They are mutually exclusive.
@@ -260,13 +355,19 @@ func (s *MemoryStore) buildMemory(text string, opts RememberOpts) (Memory, error
 		return Memory{}, validationErrorf("pass at most one of ExpiresAt, TTLSeconds")
 	}
 	if opts.TTLSeconds != nil {
-		if !(*opts.TTLSeconds > 0) || math.IsInf(*opts.TTLSeconds, 0) {
-			return Memory{}, validationErrorf("ttl_seconds must be a finite number > 0")
+		if err := finite(*opts.TTLSeconds, "ttl_seconds"); err != nil {
+			return Memory{}, err
+		}
+		if *opts.TTLSeconds <= 0 {
+			return Memory{}, validationErrorf("ttl_seconds must be > 0")
 		}
 		expiresAt = nowFloat() + *opts.TTLSeconds
 	} else if opts.ExpiresAt != nil {
-		if !isInstant(*opts.ExpiresAt) {
-			return Memory{}, validationErrorf("expires_at must be a finite number >= 0")
+		if err := finite(*opts.ExpiresAt, "expires_at"); err != nil {
+			return Memory{}, err
+		}
+		if *opts.ExpiresAt < 0 {
+			return Memory{}, validationErrorf("expires_at must be >= 0")
 		}
 		expiresAt = *opts.ExpiresAt
 	}
@@ -286,8 +387,8 @@ func (s *MemoryStore) buildMemory(text string, opts RememberOpts) (Memory, error
 		} else {
 			importance = s.cfg.DefaultImportance
 		}
-	} else {
-		importance = clamp01(*opts.Importance)
+	} else if importance, err = unit(*opts.Importance, "importance"); err != nil {
+		return Memory{}, err
 	}
 
 	// Sub-second precision, matching Python's time.time(): whole-second
@@ -314,6 +415,7 @@ func (s *MemoryStore) buildMemory(text string, opts RememberOpts) (Memory, error
 		ValidFrom:    validFrom,
 		ValidUntil:   validUntil,
 	}
+	s.stamp(&m)
 	// Always recorded, not only when this write asked for idempotency. Gating it
 	// on the flag made dedup work solely between writes that BOTH opted in: an
 	// ordinary Remember followed by an Idempotent re-assertion of the same fact
@@ -401,7 +503,7 @@ func (s *MemoryStore) findByContentHashes(ctx context.Context, digests []string)
 
 func (s *MemoryStore) Remember(ctx context.Context, text string, opts RememberOpts) (Memory, bool, []Conflict, error) {
 	if opts.Idempotent {
-		existing, ok, err := s.findByContentHash(ctx, ContentHash(strings.TrimSpace(text)))
+		existing, ok, err := s.findByContentHash(ctx, ContentHash(s.RedactText(strings.TrimSpace(text))))
 		if err != nil {
 			return Memory{}, false, nil, err
 		}
@@ -457,6 +559,12 @@ func (s *MemoryStore) Remember(ctx context.Context, text string, opts RememberOp
 		}
 	}
 
+	// The row and its journal entry are one step for a backup.
+	ctx, done, err := s.whole(ctx)
+	if err != nil {
+		return Memory{}, false, nil, err
+	}
+	defer done()
 	err = s.backend.Add(ctx, []vector.Item{{
 		ID:        m.ID,
 		Content:   m.Text,
@@ -468,6 +576,7 @@ func (s *MemoryStore) Remember(ctx context.Context, text string, opts RememberOp
 	}
 	s.recordCall("remember")
 	s.journalEntry("remember", m.ID, nil, m.ToDict(), nil)
+	s.gapsAnswered(ctx, []Memory{m}, vecs)
 
 	// warn/supersede resolve AFTER the write: supersede has to point the older
 	// memories at an id that exists, and warn names the stored row.
@@ -633,6 +742,15 @@ func (s *MemoryStore) RememberMany(ctx context.Context, items []RememberItem, ba
 		}
 	}
 
+	ctx, done, err := s.whole(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	// All of the batch is written or none of it, and it does not evict itself.
+	if ctx, err = s.RoomFor(ctx, len(mems), nil); err != nil {
+		return nil, err
+	}
 	// Batched embed + add; keep each vector to reuse for the conflict scan.
 	vecsAll := make([][]float32, len(mems))
 	for start := 0; start < len(mems); start += batchSize {
@@ -666,6 +784,7 @@ func (s *MemoryStore) RememberMany(ctx context.Context, items []RememberItem, ba
 			s.recordCall("remember")
 			s.journalEntry("remember", m.ID, nil, m.ToDict(), nil)
 		}
+		s.gapsAnswered(ctx, chunk, vecs)
 	}
 
 	// Only newly written rows are scanned: an idempotent hit was already in the
@@ -715,6 +834,11 @@ func (s *MemoryStore) Recall(ctx context.Context, query string, k int, opts Reca
 		c := sanitize.Query(query)
 		cleaned, query = &c, c.Clean
 	}
+	if err := errors.Join(encodable(query, "query"), encodable(opts.Source, "source"),
+		finite(float64(opts.MinImportance), "min_importance"), finite(opts.AsOf, "as_of"),
+		finite(opts.Since, "since"), finite(opts.Until, "until"), finiteWeights(opts.Weights)); err != nil {
+		return nil, err
+	}
 	if opts.Mode == "" {
 		opts.Mode = ModeSemantic
 	}
@@ -740,13 +864,13 @@ func (s *MemoryStore) Recall(ctx context.Context, query string, k int, opts Reca
 			return nil, err
 		}
 	}
-	if opts.Diversity != nil && (*opts.Diversity < 0 || *opts.Diversity > 1) {
+	if opts.Diversity != nil && !(*opts.Diversity >= 0 && *opts.Diversity <= 1) {
 		return nil, validationErrorf("diversity must be in [0, 1]")
 	}
-	if opts.DedupThreshold != nil && (*opts.DedupThreshold < 0 || *opts.DedupThreshold > 1) {
+	if opts.DedupThreshold != nil && !(*opts.DedupThreshold >= 0 && *opts.DedupThreshold <= 1) {
 		return nil, validationErrorf("dedup_threshold must be in [0, 1]")
 	}
-	if opts.MinCosine != nil && (*opts.MinCosine < -1 || *opts.MinCosine > 1) {
+	if opts.MinCosine != nil && !(*opts.MinCosine >= -1 && *opts.MinCosine <= 1) {
 		return nil, validationErrorf("min_cosine must be in [-1, 1]")
 	}
 	// "" means unspecified and defaults to pool. Anything else has to be a
@@ -782,7 +906,8 @@ func (s *MemoryStore) Recall(ctx context.Context, query string, k int, opts Reca
 
 	t0 := time.Now()
 	s.recordCall("recall")
-	defer func() { s.recordRecallLatency(time.Since(t0)) }()
+	laps := newStageTimer(t0)
+	defer func() { s.recordRecallLatency(time.Since(t0)); s.recordStages(laps) }()
 
 	reranker := opts.Reranker
 	if reranker == nil {
@@ -882,6 +1007,9 @@ func (s *MemoryStore) Recall(ctx context.Context, query string, k int, opts Reca
 	if w.Cosine+w.Lexical+w.Recency+w.Importance <= 0 {
 		return nil, validationErrorf("HybridWeights: at least one core weight (cosine/lexical/recency/importance) must be > 0")
 	}
+	if err := w.validateGraphShape(); err != nil {
+		return nil, err
+	}
 
 	var expl map[string]map[string]any
 	var scored []scoredCand
@@ -951,10 +1079,12 @@ func (s *MemoryStore) Recall(ctx context.Context, query string, k int, opts Reca
 	// is nothing left to find.
 	exhausted := nFetch >= count || (opts.MinCosine != nil && len(hits) > 0 &&
 		hits[len(hits)-1].Similarity < *opts.MinCosine)
+	laps.lap("query")
 
 	// Full-corpus lexical recall — see unionLexical.
 	if opts.LexicalIndex == LexicalCorpus && opts.Mode == ModeHybrid {
 		hits = s.unionLexical(ctx, hits, query, queryVec, nFetch)
+		laps.lap("lexical")
 	}
 
 	// The "where-clause" filters (type/importance/source/since/until) form
@@ -970,6 +1100,7 @@ func (s *MemoryStore) Recall(ctx context.Context, query string, k int, opts Reca
 	if scored, err = scorePool(hits); err != nil {
 		return nil, err
 	}
+	laps.lap("score")
 	if !exhausted && shown(scored) < k {
 		// The filters dropped so much that rows further away are needed:
 		// extend the pool with those that pass, however far they are.
@@ -979,12 +1110,14 @@ func (s *MemoryStore) Recall(ctx context.Context, query string, k int, opts Reca
 			opts.MinCosine, eligible, excluded); err != nil {
 			return nil, err
 		}
+		laps.lap("query")
 		if opts.Explain {
 			expl = map[string]map[string]any{}
 		}
 		if scored, err = scorePool(hits); err != nil {
 			return nil, err
 		}
+		laps.lap("score")
 	}
 	pool = hits
 
@@ -996,6 +1129,7 @@ func (s *MemoryStore) Recall(ctx context.Context, query string, k int, opts Reca
 			return nil, err
 		}
 		expand = nil
+		laps.lap("expand")
 	}
 
 	if reranker != nil && len(scored) > 0 {
@@ -1003,6 +1137,7 @@ func (s *MemoryStore) Recall(ctx context.Context, query string, k int, opts Reca
 		if err != nil {
 			return nil, err
 		}
+		laps.lap("rerank")
 	}
 
 	// Graph expansion with rerank=true: merge expanded neighbours into the
@@ -1085,6 +1220,7 @@ func (s *MemoryStore) Recall(ctx context.Context, query string, k int, opts Reca
 				sort.SliceStable(scored, func(i, j int) bool { return scored[i].score > scored[j].score })
 			}
 		}
+		laps.lap("expand")
 	}
 
 	seeds := scored
@@ -1118,6 +1254,7 @@ func (s *MemoryStore) Recall(ctx context.Context, query string, k int, opts Reca
 		}
 		out = append(out, mws)
 	}
+	laps.lap("select")
 
 	// Touch accessed memories (batched) unless read-only.
 	if !opts.NoTouch && len(out) > 0 {
@@ -1128,6 +1265,8 @@ func (s *MemoryStore) Recall(ctx context.Context, query string, k int, opts Reca
 		if err := s.touchMany(ctx, mems); err != nil {
 			log.Printf("ai-houkai: touch: %v", err)
 		}
+		s.noteCorecall(out)
+		laps.lap("touch")
 	}
 
 	// Graph expansion (rerank=false) skips relevance scoring, but still obeys
@@ -1154,12 +1293,14 @@ func (s *MemoryStore) Recall(ctx context.Context, query string, k int, opts Reca
 				out = append(out, m)
 			}
 		}
+		laps.lap("expand")
 	}
 
 	if opts.Context > 0 {
 		if err := s.attachContext(ctx, out, opts.Context, admissible); err != nil {
 			return nil, err
 		}
+		laps.lap("context")
 	}
 	if opts.Explain && cleaned != nil && len(out) > 0 {
 		if out[0].Explain == nil {
@@ -1392,10 +1533,15 @@ func (s *MemoryStore) Edit(ctx context.Context, memoryID string, opts EditOpts) 
 		mem.Polarity = *opts.Polarity
 	}
 	if opts.Importance != nil {
-		mem.Importance = clamp01(*opts.Importance)
+		if mem.Importance, err = unit(*opts.Importance, "importance"); err != nil {
+			return Memory{}, err
+		}
 	}
 	if opts.ExpiresAt != nil {
-		if !isInstant(*opts.ExpiresAt) {
+		if err := finite(*opts.ExpiresAt, "expires_at"); err != nil {
+			return Memory{}, err
+		}
+		if *opts.ExpiresAt < 0 {
 			return Memory{}, validationErrorf("expires_at must be >= 0")
 		}
 		mem.ExpiresAt = *opts.ExpiresAt
@@ -1432,12 +1578,21 @@ func (s *MemoryStore) Edit(ctx context.Context, memoryID string, opts EditOpts) 
 		mem.Tags = append([]string{}, opts.Tags...)
 	}
 	if opts.Source != nil {
+		if err := encodable(*opts.Source, "source"); err != nil {
+			return Memory{}, err
+		}
 		mem.Source = *opts.Source
 	}
 	if opts.Text != nil {
+		if err := encodable(*opts.Text, "text"); err != nil {
+			return Memory{}, err
+		}
 		newText := strings.TrimSpace(*opts.Text)
 		if newText == "" {
 			return Memory{}, validationErrorf("text must be non-empty")
+		}
+		if newText, mem.Tags, err = s.private(newText, mem.Tags); err != nil {
+			return Memory{}, err
 		}
 		// Keep the dedup hash in step, or an edited memory would still answer
 		// to its original text on the next idempotent write. Unconditional, as
@@ -1463,6 +1618,11 @@ func (s *MemoryStore) Edit(ctx context.Context, memoryID string, opts EditOpts) 
 	if reflect.DeepEqual(mem.ToDict(), was.ToDict()) {
 		return mem, nil // nothing to do — keep the journal quiet
 	}
+	ctx, done, err := s.whole(ctx)
+	if err != nil {
+		return Memory{}, err
+	}
+	defer done()
 	before, mem, err := s.applyEdit(ctx, was, mem)
 	if err != nil {
 		return Memory{}, err
@@ -1581,43 +1741,7 @@ func (s *MemoryStore) ProbeEmbedding(ctx context.Context) map[string]any {
 // a billed/rate-limited remote embedder). Not-ready results are never cached,
 // so recovery is detected on the next probe.
 func (s *MemoryStore) Readiness(ctx context.Context, cacheTTL time.Duration) map[string]any {
-	if cacheTTL > 0 {
-		s.readinessMu.Lock()
-		cached := s.readinessResult
-		fresh := time.Since(s.readinessTS) < cacheTTL
-		s.readinessMu.Unlock()
-		if cached != nil && fresh {
-			if ready, _ := cached["ready"].(bool); ready {
-				return cached
-			}
-		}
-	}
-
-	checks := map[string]any{}
-	if n, err := s.Count(ctx); err != nil {
-		checks["store"] = map[string]any{"ok": false, "error": err.Error()}
-	} else {
-		checks["store"] = map[string]any{"ok": true, "count": n}
-	}
-	checks["embedder"] = s.ProbeEmbedding(ctx)
-	checks["embedder_identity"] = s.EmbedderStatus(ctx)
-
-	ready := true
-	for _, c := range checks {
-		if m, ok := c.(map[string]any); ok {
-			if b, _ := m["ok"].(bool); !b {
-				ready = false
-			}
-		}
-	}
-	result := map[string]any{"ready": ready, "checks": checks}
-	if cacheTTL > 0 && ready {
-		s.readinessMu.Lock()
-		s.readinessTS = time.Now()
-		s.readinessResult = result
-		s.readinessMu.Unlock()
-	}
-	return result
+	return s.ReadinessWith(ctx, ReadinessOpts{CacheTTL: cacheTTL})
 }
 
 func (s *MemoryStore) recordCall(name string) {
@@ -1656,6 +1780,7 @@ func (s *MemoryStore) Metrics(ctx context.Context) (map[string]any, error) {
 		calls[k] = v
 	}
 	n := s.recallCount
+	sumMs := roundMs(s.recallTotalS)
 	avgMs := 0.0
 	if n > 0 {
 		avgMs = math.Round(s.recallTotalS/float64(n)*1e3*1e3) / 1e3
@@ -1684,12 +1809,14 @@ func (s *MemoryStore) Metrics(ctx context.Context) (map[string]any, error) {
 		"calls":          calls,
 		"recall_latency_ms": map[string]any{
 			"count": n,
+			"sum":   sumMs,
 			"avg":   avgMs,
 			"max":   maxMs,
 			"p50":   pct(50),
 			"p95":   pct(95),
 			"p99":   pct(99),
 		},
+		"recall_stage_ms": s.stageMetrics(),
 	}, nil
 }
 
@@ -1880,26 +2007,7 @@ func (s *MemoryStore) StateAt(ctx context.Context, timestamp float64) ([]Memory,
 	}
 	state := map[string]map[string]any{}
 	for _, e := range entries {
-		switch e.Op {
-		case "remember", "import", "edit", "supersede", "restore":
-			if e.After != nil {
-				state[e.ID] = e.After
-			}
-		case "forget":
-			delete(state, e.ID)
-		case "nuke":
-			state = map[string]map[string]any{}
-		case "link":
-			replayLink(state, e.Meta, true)
-		case "unlink":
-			replayLink(state, e.Meta, false)
-		case "undo":
-			if e.After != nil {
-				state[e.ID] = e.After
-			} else if ofOp, _ := e.Meta["of_op"].(string); ofOp == "remember" {
-				delete(state, e.ID)
-			}
-		}
+		replay(state, e)
 	}
 	out := make([]Memory, 0, len(state))
 	for _, d := range state {
@@ -1940,12 +2048,18 @@ func (s *MemoryStore) Nuke(ctx context.Context) (int, error) {
 	if err := s.refuseIfReadOnly(); err != nil {
 		return 0, err
 	}
+	ctx, done, err := s.whole(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer done()
 	items, err := s.backend.All(ctx)
 	if err != nil {
 		return 0, err
 	}
-	// The ledger would otherwise report every source as already filed.
-	if err := DeleteLedger(s.cfg.Path, s.cfg.Collection); err != nil {
+	// The ledger would otherwise report every source as already filed. It is
+	// the whole collection's, so a scope removes its own part only.
+	if err := os.RemoveAll(s.ledgerDir()); err != nil {
 		return 0, err
 	}
 	if len(items) == 0 {
@@ -1955,8 +2069,17 @@ func (s *MemoryStore) Nuke(ctx context.Context) (int, error) {
 	for i, it := range items {
 		ids[i] = it.ID
 	}
-	if err := s.backend.Delete(ctx, ids); err != nil {
+	// Every row goes, and with it every link: nothing to bring in line.
+	// Within a scope the others stay, and so do the links they hold.
+	clear := ctx
+	if s.cfg.Scope.IsZero() {
+		clear = context.WithValue(ctx, noEdgesKey{}, true)
+	}
+	if err := s.backend.Delete(clear, ids); err != nil {
 		return 0, err
+	}
+	if s.cfg.Scope.IsZero() {
+		s.linksMarkBuilt(0)
 	}
 	s.journalEntry("nuke", "*", nil, nil, map[string]any{"count": len(ids)})
 	return len(ids), nil
@@ -2062,6 +2185,11 @@ func (s *MemoryStore) Link(ctx context.Context, srcID, dstID, rel string) error 
 	}
 	// The journal is searched by id, so a prefix must not end up in it.
 	srcID, dstID = s.fullID(ctx, srcID), s.fullID(ctx, dstID)
+	ctx, done, err := s.whole(ctx)
+	if err != nil {
+		return err
+	}
+	defer done()
 	added, err := s.linkRaw(ctx, srcID, dstID, rel)
 	if err != nil {
 		return err
@@ -2108,6 +2236,11 @@ func (s *MemoryStore) linkRaw(ctx context.Context, srcID, dstID, rel string) (bo
 
 func (s *MemoryStore) Unlink(ctx context.Context, srcID, dstID, rel string) (int, error) {
 	srcID, dstID = s.fullID(ctx, srcID), s.fullID(ctx, dstID)
+	ctx, done, err := s.whole(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer done()
 	removedRels, err := s.unlinkRaw(ctx, srcID, dstID, rel)
 	if err != nil {
 		return 0, err
@@ -2188,71 +2321,98 @@ func (s *MemoryStore) Neighbors(ctx context.Context, memID, rel, direction strin
 	if depth <= 0 {
 		return nil, nil
 	}
-	// Links are stored on their source only, so finding who points at a row
-	// takes a pass over all of them: one for the whole walk.
-	incoming := map[string][]string{}
+	// A row lists its incoming links too; a collection that has no index of
+	// them yet is scanned once for the whole walk (see LinksReindex).
+	var in *incomingLinks
 	if direction != "out" {
-		all, err := s.allMemories(ctx)
-		if err != nil {
+		var err error
+		if in, err = s.incoming(ctx); err != nil {
 			return nil, err
 		}
-		for _, m := range all {
-			rows[m.ID] = m
-			for _, l := range m.Links {
-				if from := incoming[l.To]; len(from) == 0 || from[len(from)-1] != m.ID {
-					incoming[l.To] = append(from, m.ID)
-				}
-			}
+	}
+	relOK := func(r string) bool { return rel == "" || r == rel }
+	pointingAt := func(id string) ([]InLink, error) {
+		if in == nil {
+			return nil, nil
 		}
+		if m, ok := rows[id]; ok {
+			return in.of(ctx, id, &m)
+		}
+		return in.of(ctx, id, nil)
 	}
 	visited := map[string]bool{root: true}
 	var results []NeighborResult
-	queue := []string{root}
-	// reach reports the edges of m that lead to `to`, one result for each.
-	reach := func(m, found Memory, to string) bool {
-		hit := false
-		for _, l := range m.Links {
-			if l.To == to && (rel == "" || l.Rel == rel) {
-				results, hit = append(results, NeighborResult{Memory: found, Rel: l.Rel}), true
-			}
-		}
-		return hit
-	}
-
-	for d := 0; d < depth && len(queue) > 0; d++ {
-		if direction == "out" {
-			var targets []string
-			for _, qid := range queue {
-				for _, l := range rows[qid].Links {
-					if rel == "" || l.Rel == rel {
-						targets = append(targets, l.To)
+	frontier := []string{root}
+	// One read per hop: the rows at the other end of the frontier's links.
+	for d := 0; d < depth && len(frontier) > 0; d++ {
+		var ends []string
+		for _, mid := range frontier {
+			if direction != "in" {
+				for _, l := range rows[mid].Links {
+					if relOK(l.Rel) {
+						ends = append(ends, l.To)
 					}
 				}
 			}
-			if err := s.load(ctx, rows, targets); err != nil {
+			from, err := pointingAt(mid)
+			if err != nil {
 				return nil, err
 			}
+			for _, e := range from {
+				if relOK(e.Rel) {
+					ends = append(ends, e.Src)
+				}
+			}
+		}
+		if err := s.load(ctx, rows, ends); err != nil {
+			return nil, err
 		}
 		var next []string
-		for _, qid := range queue {
+		for _, mid := range frontier {
+			// Two memories may be joined by several differently-typed edges:
+			// report each rel, but visit/expand the node only once.
+			joined := map[string][]string{}
+			var order []string
+			join := func(other, r string) {
+				if _, ok := joined[other]; !ok {
+					order = append(order, other)
+				}
+				joined[other] = append(joined[other], r)
+			}
 			if direction != "in" {
-				m := rows[qid]
-				for _, l := range m.Links {
-					nb, ok := rows[l.To]
-					if ok && !visited[l.To] && reach(m, nb, l.To) {
-						visited[l.To] = true
-						next = append(next, l.To)
+				for _, l := range rows[mid].Links {
+					if relOK(l.Rel) && !visited[l.To] {
+						join(l.To, l.Rel)
 					}
 				}
 			}
-			for _, id := range incoming[qid] {
-				if other := rows[id]; !visited[id] && reach(other, other, qid) {
-					visited[id] = true
-					next = append(next, id)
+			out := len(order)
+			from, err := pointingAt(mid)
+			if err != nil {
+				return nil, err
+			}
+			for _, e := range from {
+				if !relOK(e.Rel) || visited[e.Src] {
+					continue
 				}
+				if at := slices.Index(order, e.Src); at >= 0 && at < out {
+					continue // reached along its own link already
+				}
+				join(e.Src, e.Rel)
+			}
+			for _, other := range order {
+				found, ok := rows[other]
+				if !ok {
+					continue
+				}
+				for _, r := range joined[other] {
+					results = append(results, NeighborResult{Memory: found, Rel: r})
+				}
+				visited[other] = true
+				next = append(next, other)
 			}
 		}
-		queue = next
+		frontier = next
 	}
 	return results, nil
 }
@@ -2264,75 +2424,7 @@ func (s *MemoryStore) Neighbors(ctx context.Context, memID, rel, direction strin
 // not truncated: a node first reached with 0 remaining hops is expanded again
 // when a shorter path reaches it with budget to spare.
 func (s *MemoryStore) Subgraph(ctx context.Context, ids []string, depth int) (Graph, error) {
-	var g Graph
-	bestRemaining := map[string]int{}
-	inNodes := map[string]bool{}
-	type edgeKey struct{ from, to, rel string }
-	edgeSeen := map[edgeKey]bool{}
-
-	// Read level by level, then walk what was read.
-	rows, level := map[string]Memory{}, ids
-	for d := 0; d <= depth && len(level) > 0; d++ {
-		known := len(rows)
-		if err := s.load(ctx, rows, level); err != nil {
-			return g, err
-		}
-		if d == 0 {
-			for _, id := range ids {
-				if _, ok := rows[id]; !ok {
-					if m, err := s.GetByID(ctx, id); err == nil { // a prefix
-						rows[id], rows[m.ID] = m, m
-					}
-				}
-			}
-		}
-		if len(rows) == known {
-			break
-		}
-		var next []string
-		for _, id := range level {
-			for _, l := range rows[id].Links {
-				if _, ok := rows[l.To]; !ok {
-					next = append(next, l.To)
-				}
-			}
-		}
-		level = next
-	}
-
-	var visit func(mid string, remaining int)
-	visit = func(mid string, remaining int) {
-		m, ok := rows[mid]
-		if !ok {
-			return
-		}
-		if prev, ok := bestRemaining[m.ID]; ok && prev >= remaining {
-			return
-		}
-		bestRemaining[m.ID] = remaining
-		if !inNodes[m.ID] {
-			inNodes[m.ID] = true
-			g.Nodes = append(g.Nodes, m)
-		}
-		if remaining > 0 {
-			for _, l := range m.Links {
-				k := edgeKey{m.ID, l.To, l.Rel}
-				if !edgeSeen[k] {
-					edgeSeen[k] = true
-					g.Edges = append(g.Edges, struct {
-						From string
-						To   string
-						Rel  string
-					}{From: m.ID, To: l.To, Rel: l.Rel})
-				}
-				visit(l.To, remaining-1)
-			}
-		}
-	}
-	for _, mid := range ids {
-		visit(mid, depth)
-	}
-	return g, nil
+	return s.SubgraphDirected(ctx, ids, depth, "out")
 }
 
 func (s *MemoryStore) FindConflicts(ctx context.Context, memID string, threshold float32) ([]Conflict, error) {
@@ -2422,6 +2514,11 @@ func (s *MemoryStore) Restore(ctx context.Context, memID string) (bool, error) {
 		return false, err
 	}
 	ctx = context.WithoutCancel(ctx) // see doSupersede
+	ctx, done, err := s.whole(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer done()
 	m, err := s.GetByID(ctx, memID)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -2480,7 +2577,8 @@ func (s *MemoryStore) touchMany(ctx context.Context, mems []*Memory) error {
 			"access_count":  full["access_count"],
 		}}
 	}
-	return s.patchEach(ctx, patches, nil)
+	// Access counters wait for nobody: a backup has no use for them.
+	return s.patchEach(asBookkeeping(ctx), patches, nil)
 }
 
 func (s *MemoryStore) resolvePrefix(ctx context.Context, prefix string) (vector.Item, error) {
@@ -2666,9 +2764,17 @@ func (s *MemoryStore) Stats(ctx context.Context) (map[string]any, error) {
 		}
 	}
 
+	links, err := s.LinksStatus(ctx)
+	if err != nil {
+		return nil, err
+	}
+	quota, err := s.QuotaStatus(ctx)
+	if err != nil {
+		return nil, err
+	}
 	// Base fields mirror the Python CLI stats dict exactly (avg_importance is
 	// only reported inside the health block, not here).
-	return map[string]any{
+	data := map[string]any{
 		"store_path":       s.cfg.Path,
 		"collection":       s.cfg.Collection,
 		"total":            len(mems),
@@ -2677,7 +2783,17 @@ func (s *MemoryStore) Stats(ctx context.Context) (map[string]any, error) {
 		"by_type":          typeCounts,
 		"top_tags":         topNMap(tagCounts, 15),
 		"store_size_bytes": dirSize(s.cfg.Path),
-	}, nil
+		"links":            links,
+		"feedback":         feedbackStatusOf(mems),
+	}
+	if quota != nil {
+		data["quota"] = quota
+	}
+	// The counts above are the scope's when the store works within one.
+	if !s.cfg.Scope.IsZero() {
+		data["scope"] = s.cfg.Scope.AsMap()
+	}
+	return data, nil
 }
 
 // dirSize sums the byte sizes of all files under path (0 if it doesn't exist).

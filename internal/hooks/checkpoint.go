@@ -25,6 +25,11 @@ func foldMessages(state map[string]any, line []byte) {
 	if !ok {
 		return
 	}
+	addPrompt(state, text)
+}
+
+// addPrompt is the same for a host that hands over the prompt itself.
+func addPrompt(state map[string]any, text string) {
 	recent, _ := state["recent"].([]any)
 	// A fresh slice, because the cursor this state was copied from shares it.
 	recent = append(recent[:len(recent):len(recent)], shorten(text))

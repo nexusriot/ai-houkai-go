@@ -86,11 +86,11 @@ func TestExpansionHonorsLifecycleOverrides(t *testing.T) {
 func graphApproxEq(a, b, tol float32) bool { return float32(math.Abs(float64(a-b))) <= tol }
 
 func TestGraphSpreadEmptyAndNoEdges(t *testing.T) {
-	if graphSpread(nil, nil) != nil {
+	if graphSpread(nil, nil, 0, 0) != nil {
 		t.Error("empty pool should return nil")
 	}
 	mems := []Memory{{ID: "a"}, {ID: "b"}}
-	if graphSpread(mems, []float32{0.9, 0.5}) != nil {
+	if graphSpread(mems, []float32{0.9, 0.5}, 0, 0) != nil {
 		t.Error("pool with no internal edges should return nil")
 	}
 }
@@ -101,7 +101,7 @@ func TestGraphSpreadStarHub(t *testing.T) {
 		{ID: "l1"}, {ID: "l2"}, {ID: "l3"}, {ID: "lonely"},
 	}
 	seeds := []float32{0.5, 0.5, 0.5, 0.5, 0.5}
-	spread := graphSpread(mems, seeds)
+	spread := graphSpread(mems, seeds, 0, 0)
 	if spread == nil {
 		t.Fatal("expected non-nil spread for a pool with edges")
 	}
@@ -123,7 +123,7 @@ func TestGraphSpreadReverseEdges(t *testing.T) {
 		{ID: "center", Links: []Link{{To: "l1", Rel: "related"}, {To: "l2", Rel: "related"}}},
 		{ID: "l1"}, {ID: "l2"},
 	}
-	spread := graphSpread(mems, []float32{0.3, 0.3, 0.3})
+	spread := graphSpread(mems, []float32{0.3, 0.3, 0.3}, 0, 0)
 	if !graphApproxEq(spread["center"], 1.0, 1e-6) {
 		t.Errorf("center should reach max spread via reverse edges, got %.4f", spread["center"])
 	}

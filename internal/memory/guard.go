@@ -4,17 +4,20 @@ import (
 	"context"
 	"errors"
 
-	"github.com/nexusriot/ai-houkai-go/internal/inflight"
 	"github.com/nexusriot/ai-houkai-go/internal/vector"
 )
 
 // ErrReadOnly is returned by every change attempted on a read-only store.
 var ErrReadOnly = errors.New("this store is read-only; reopen it without read-only mode to change it")
 
-// guardedBackend is the store's only way to its vectors. It refuses writes in
-// read-only mode, keeps the in-flight marker in place around the writes a
-// crash would leave in doubt, and records the embedder after the first rows
-// land. Wrapping the backend covers every write path, including future ones.
+// guardedBackend is the store's only way to its vectors, and the one place
+// that changes a row. What must hold for every write is therefore said once:
+// read-only mode refuses it, a backup in progress is waited for (the write
+// lock), the in-flight marker is in place around the writes a crash would
+// leave in doubt, the embedder is checked and recorded, a cap on the
+// collection is kept (quota.go) and links that changed are recorded at both
+// ends (linkindex.go). Wrapping the backend covers every write path,
+// including future ones.
 type guardedBackend struct {
 	vector.Backend
 	s *MemoryStore
@@ -28,28 +31,36 @@ func (g *guardedBackend) Add(ctx context.Context, items []vector.Item) error {
 	if err := g.s.ensureEmbedder(ctx); err != nil {
 		return err
 	}
+	if err := g.s.roomForItems(ctx, items); err != nil {
+		return err
+	}
 	return g.s.addVectors(ctx, items)
 }
 
 // addVectors writes rows whatever embedder is on record, and records the
 // configured one if none is.
 func (s *MemoryStore) addVectors(ctx context.Context, items []vector.Item) error {
-	end := inflight.Begin(s.marker)
-	defer end()
+	ctx, done, err := s.gate(ctx, true)
+	if err != nil {
+		return err
+	}
+	defer done()
+	items, added, removed := s.linksOfAdd(ctx, items)
 	if err := s.rawBackend.Add(ctx, items); err != nil {
 		return err
 	}
 	if len(items) > 0 {
 		s.recordEmbedder(len(items[0].Embedding))
 	}
+	s.linksSeen.note(items)
+	// Only now are all of them there to be pointed at.
+	s.edgesChanged(ctx, added, removed)
 	return nil
 }
 
 func (g *guardedBackend) UpdateMetadata(ctx context.Context, id string, meta map[string]string) error {
-	if g.s.readOnly.Load() {
-		return ErrReadOnly
-	}
-	return g.Backend.UpdateMetadata(ctx, id, meta)
+	_, err := g.UpdateMetadataMany(ctx, []vector.MetadataPatch{{ID: id, Meta: meta}})
+	return err
 }
 
 func (g *guardedBackend) UpdateMetadataMany(ctx context.Context, patches []vector.MetadataPatch) (int, error) {
@@ -59,16 +70,63 @@ func (g *guardedBackend) UpdateMetadataMany(ctx context.Context, patches []vecto
 	if g.s.readOnly.Load() {
 		return 0, ErrReadOnly
 	}
-	return g.Backend.UpdateMetadataMany(ctx, patches)
+	ctx, done, err := g.s.gate(ctx, false)
+	if err != nil {
+		return 0, err
+	}
+	defer done()
+	return g.s.patchWithEdges(ctx, patches)
 }
 
 func (g *guardedBackend) Delete(ctx context.Context, ids []string) error {
 	if g.s.readOnly.Load() {
 		return ErrReadOnly
 	}
-	end := inflight.Begin(g.s.marker)
-	defer end()
-	return g.Backend.Delete(ctx, ids)
+	ctx, done, err := g.s.gate(ctx, true)
+	if err != nil {
+		return err
+	}
+	defer done()
+	removed := g.s.linksOfDelete(ctx, ids)
+	if err := g.Backend.Delete(ctx, ids); err != nil {
+		return err
+	}
+	g.s.linksSeen.forget(ids)
+	g.s.edgesChanged(ctx, nil, removed)
+	return nil
+}
+
+// The reads are passed on as they are; the gateway only remembers the links
+// of what went by, so that a later write of the row knows what they were.
+
+func (g *guardedBackend) Get(ctx context.Context, ids []string) ([]vector.Item, error) {
+	items, err := g.Backend.Get(ctx, ids)
+	g.s.linksSeen.note(items)
+	return items, err
+}
+
+func (g *guardedBackend) All(ctx context.Context) ([]vector.Item, error) {
+	items, err := g.Backend.All(ctx)
+	g.s.linksSeen.note(items)
+	return items, err
+}
+
+func (g *guardedBackend) SearchDocuments(ctx context.Context, substr string, limit int) ([]vector.Item, error) {
+	items, err := g.Backend.SearchDocuments(ctx, substr, limit)
+	g.s.linksSeen.note(items)
+	return items, err
+}
+
+func (g *guardedBackend) SearchMetadata(ctx context.Context, where map[string]string, limit int) ([]vector.Item, error) {
+	items, err := g.Backend.SearchMetadata(ctx, where, limit)
+	g.s.linksSeen.note(items)
+	return items, err
+}
+
+func (g *guardedBackend) Query(ctx context.Context, embedding []float32, k int) ([]vector.Hit, error) {
+	hits, err := g.Backend.Query(ctx, embedding, k)
+	g.s.linksSeen.noteHits(hits)
+	return hits, err
 }
 
 // EnterReadOnly refuses every change to the collection from here on: recalls

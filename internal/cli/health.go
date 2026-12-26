@@ -15,7 +15,7 @@ var bucketLabels = []string{"0.0–0.2", "0.2–0.4", "0.4–0.6", "0.6–0.8", 
 // healthDecayScore mirrors DecayEngine.Score exactly, including the optional
 // recall-frequency reinforcement term, so the histogram and at-risk count match
 // what `houkai prune` would actually remove.
-func healthDecayScore(importance float32, lastAccessed float64, decayRate float32, accessCount int, freqWeight float32) float32 {
+func healthDecayScore(importance float32, lastAccessed float64, decayRate float32, accessCount int, freqWeight float32, utility float64, utilityWeight float32) float32 {
 	days := (float64(time.Now().Unix()) - lastAccessed) / 86400.0
 	if days < 0 {
 		days = 0
@@ -26,6 +26,9 @@ func healthDecayScore(importance float32, lastAccessed float64, decayRate float3
 			accessCount = 0
 		}
 		base *= 1.0 + float64(freqWeight)*math.Log1p(float64(accessCount))
+	}
+	if utilityWeight != 0 {
+		base *= math.Max(0.1, 1.0+float64(utilityWeight)*(2.0*utility-1.0))
 	}
 	return float32(base)
 }
@@ -43,7 +46,7 @@ func decayBucket(score float32) int {
 
 // computeHealth builds the detailed health report over active memories,
 // mirroring Python's _compute_health.
-func computeHealth(active []memory.Memory, staleDays int, decayRate, minScore float32, protectTypes []string, freqWeight float32) map[string]any {
+func computeHealth(active []memory.Memory, staleDays int, decayRate, minScore float32, protectTypes []string, freqWeight, utilityWeight float32) map[string]any {
 	now := float64(time.Now().Unix())
 	staleTS := now - float64(staleDays)*86400.0
 	protect := map[string]bool{}
@@ -55,7 +58,7 @@ func computeHealth(active []memory.Memory, staleDays int, decayRate, minScore fl
 	atRisk, neverRecalled, stale, episodic, totalLinks := 0, 0, 0, 0, 0
 	var totalImp float32
 	for _, m := range active {
-		s := healthDecayScore(m.Importance, m.LastAccessed, decayRate, m.AccessCount, freqWeight)
+		s := healthDecayScore(m.Importance, m.LastAccessed, decayRate, m.AccessCount, freqWeight, m.Utility(), utilityWeight)
 		hist[decayBucket(s)]++
 		if s < minScore && !protect[string(m.Type)] {
 			atRisk++
@@ -150,6 +153,9 @@ func renderStatsText(data map[string]any) {
 		for _, t := range tags {
 			fmt.Printf("  %s\n", t)
 		}
+	}
+	if fb, ok := data["feedback"].(memory.FeedbackStatus); ok && fb.Rated > 0 {
+		fmt.Printf("\nFeedback    %d rated, mean utility %.2f\n", fb.Rated, *fb.MeanUtility)
 	}
 	if h, ok := data["health"].(map[string]any); ok {
 		renderHealthText(h)

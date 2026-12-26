@@ -55,3 +55,12 @@ type Backend interface {
 	// Close flushes / releases resources.
 	Close() error
 }
+
+// FilteredQuerier is implemented by backends that can look for neighbours
+// among the rows whose metadata matches every pair of where, instead of
+// among all of them. A store working within a scope asks through it, so that
+// the k it is given are the scope's nearest and not what is left of the
+// collection's.
+type FilteredQuerier interface {
+	QueryWhere(ctx context.Context, embedding []float32, k int, where map[string]string) ([]Hit, error)
+}

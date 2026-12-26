@@ -27,7 +27,7 @@ func New(store *memory.MemoryStore, path, collection string, opts ...Option) *se
 	// as the HTTP server's storeMu does for its handlers: Recall's
 	// access-count bump, Link, and Supersede are read-modify-write, and
 	// concurrent handlers would clobber each other's metadata writes.
-	o := &options{profile: capabilities.ProfileFull, lock: &sync.Mutex{}}
+	o := &options{profile: capabilities.ProfileFull, lock: &sync.Mutex{}, hooks: &server.Hooks{}}
 	for _, opt := range opts {
 		opt(o)
 	}
@@ -35,6 +35,7 @@ func New(store *memory.MemoryStore, path, collection string, opts ...Option) *se
 	s = server.NewMCPServer("ai-houkai", version.Version,
 		server.WithToolCapabilities(false),
 		server.WithInstructions(instructions),
+		server.WithHooks(o.hooks),
 		server.WithToolFilter(o.filter(store)),
 		server.WithToolHandlerMiddleware(o.gate(store, func(name string) *server.ServerTool { return s.GetTool(name) })),
 	)
@@ -73,8 +74,31 @@ func New(store *memory.MemoryStore, path, collection string, opts ...Option) *se
 	addSourceTools(s, store)
 	addLinkPlanTools(s, store)
 	addFactTools(s, store)
+	for _, add := range extraTools {
+		add(s, store)
+	}
+	for _, add := range extraSurfaces {
+		add(s, store, o)
+	}
 
 	return s
+}
+
+// extraTools are tools registered by the file that defines them (from an
+// init function), so adding one touches no shared list.
+var extraTools []func(*server.MCPServer, *memory.MemoryStore)
+
+// registerTools adds a group of tools to every server New builds.
+func registerTools(add func(*server.MCPServer, *memory.MemoryStore)) {
+	extraTools = append(extraTools, add)
+}
+
+// extraSurfaces are what a server offers beside tools (resources, prompts,
+// notifications); they also see the server's options (profile, store lock).
+var extraSurfaces []func(*server.MCPServer, *memory.MemoryStore, *options)
+
+func registerSurface(add func(*server.MCPServer, *memory.MemoryStore, *options)) {
+	extraSurfaces = append(extraSurfaces, add)
 }
 
 // summarizerSpec is the reflection summarizer spec ("provider:model") used
@@ -120,8 +144,8 @@ func optFloat32(req mcp.CallToolRequest, key string) *float32 {
 	return nil
 }
 
-// weightsFromReq builds HybridWeights from the `graph` and `entity_weight`
-// arguments. It starts from DefaultWeights so exposing only these add-ons
+// weightsFromReq builds HybridWeights from the `graph`, `entity_weight` and
+// `utility_weight` arguments. It starts from DefaultWeights so exposing only these add-ons
 // doesn't zero the core weights (which Recall would reject). Absent → zero value, which
 // Recall replaces with DefaultWeights.
 func weightsFromReq(req mcp.CallToolRequest) memory.HybridWeights {
@@ -130,7 +154,7 @@ func weightsFromReq(req mcp.CallToolRequest) memory.HybridWeights {
 		w = memory.DefaultWeights()
 		w.Graph = *p
 	}
-	return entityWeight(w, optFloat32(req, "entity_weight"))
+	return utilityWeight(entityWeight(w, optFloat32(req, "entity_weight")), optFloat32(req, "utility_weight"))
 }
 
 // expandFromReq builds an *ExpandSpec from flat `expand_*` arguments (nil for
@@ -224,6 +248,12 @@ func jsonText(v any) *mcp.CallToolResult {
 }
 
 func errResult(err error) *mcp.CallToolResult {
+	if full, ok := memory.AsQuotaExceeded(err); ok {
+		// A full store, on whichever tool writes: nothing was stored.
+		out := full.ToDict()
+		out["stored"] = false
+		return jsonText(out)
+	}
 	b, _ := json.Marshal(map[string]string{"error": err.Error()})
 	return mcp.NewToolResultText(string(b))
 }
@@ -282,6 +312,7 @@ func rememberHandler(store *memory.MemoryStore) func(context.Context, mcp.CallTo
 		if v, ok := args["valid_until"].(float64); ok {
 			opts.ValidUntil = &v
 		}
+		evicted := store.QuotaEvicted()
 		m, stored, conflicts, err := store.Remember(ctx, text, opts)
 		if err != nil {
 			if ce, ok := err.(*memory.ConflictError); ok {
@@ -295,9 +326,15 @@ func rememberHandler(store *memory.MemoryStore) func(context.Context, mcp.CallTo
 		// stored=false with no conflicts is an idempotent repeat: the store
 		// found the existing row and bumped it. Reporting a bare
 		// {stored:false, conflicts:[]} read as a rejected write with no reason.
+		if stored {
+			store.NoteWrite(ctx, []string{m.ID})
+		}
 		out := map[string]any{"id": m.ID, "stored": stored, "importance": m.Importance}
 		if m.ExpiresAt != 0 {
 			out["expires_at"] = m.ExpiresAt
+		}
+		if n := store.QuotaEvicted() - evicted; n > 0 {
+			out["evicted"] = n // what the write moved out, absent when it was none
 		}
 		return jsonText(out), nil
 	}
@@ -307,7 +344,7 @@ func addRememberMany(s *server.MCPServer, store *memory.MemoryStore) {
 	tool := mcp.NewTool("remember_many",
 		mcp.WithDescription("Store many memories in one batched, embedding-efficient call. Returns {stored, ids}."),
 		mcp.WithArray("items", mcp.Required(), mcp.Description("List of objects, each with a required \"text\" plus optional type/tags/importance/source/polarity/expires_at/ttl_seconds/pinned/trust/valid_from/valid_until/entities (same fields as remember)")),
-		mcp.WithNumber("batch_size", mcp.Description("Items per embed batch (default: 128)")),
+		mcp.WithNumber("batch_size", mcp.Description("Items per embed batch (default: 256)")),
 		mcp.WithString("on_conflict", mcp.Description("ignore|warn|supersede (default: store policy); raise is not supported in bulk")),
 		mcp.WithBoolean("idempotent", mcp.Description("Collapse re-assertions by normalised text, against stored rows and within this call, so a replayed batch does not accumulate near-duplicates")),
 	)
@@ -381,17 +418,22 @@ func rememberManyHandler(store *memory.MemoryStore, fields map[string]any) func(
 			ri.Entities = stringsArg(it, "entities")
 			items = append(items, ri)
 		}
-		batchSize := 128
+		batchSize := 256
 		if v, ok := req.GetArguments()["batch_size"].(float64); ok {
 			batchSize = int(v)
 		}
 		onConflict := memory.ConflictPolicy(req.GetString("on_conflict", ""))
 		idempotent := req.GetBool("idempotent", false)
 		started := float64(time.Now().UnixNano()) / 1e9
+		evicted := store.QuotaEvicted()
 		mems, err := store.RememberMany(ctx, items, batchSize, onConflict, idempotent)
 		if err != nil {
+			if _, full := memory.AsQuotaExceeded(err); full {
+				return errResult(err), nil
+			}
 			return jsonText(map[string]any{"stored": 0, "error": err.Error()}), nil
 		}
+		store.NoteWritten(ctx, mems, started)
 		ids := make([]string, len(mems))
 		// Rows created, not items submitted: an idempotent replay returns the
 		// pre-existing rows, and reporting len(mems) told the agent it had
@@ -404,7 +446,11 @@ func rememberManyHandler(store *memory.MemoryStore, fields map[string]any) func(
 				created[m.ID] = true
 			}
 		}
-		return jsonText(map[string]any{"stored": len(created), "ids": ids}), nil
+		out := map[string]any{"stored": len(created), "ids": ids}
+		if n := store.QuotaEvicted() - evicted; n > 0 {
+			out["evicted"] = n
+		}
+		return jsonText(out), nil
 	}
 }
 
@@ -436,6 +482,7 @@ func addRecall(s *server.MCPServer, store *memory.MemoryStore) {
 		mcp.WithBoolean("sanitize_query", mcp.Description("Reduce a query longer than 200 characters to the question it contains before searching (default: on; false searches the raw text)")),
 		mcp.WithString("entity", mcp.Description("Keep only memories that mention this name, whatever its case")),
 		mcp.WithNumber("entity_weight", mcp.Description("Rank up memories sharing names with the query (hybrid mode)")),
+		mcp.WithNumber("utility_weight", mcp.Description(utilityWeightDoc)),
 		mcp.WithNumber("context", mcp.Description("Attach up to this many neighbouring chunks on each side of a hit filed with ingest, as context_before / context_after")),
 		mcp.WithArray("exclude_tags", mcp.Description("Leave out memories with any of these tags"), stringItems()),
 	}
@@ -481,6 +528,7 @@ func addRecall(s *server.MCPServer, store *memory.MemoryStore) {
 		if err != nil {
 			return errResult(err), nil
 		}
+		store.NoteRecalled(ctx, query, results, opts)
 		type row struct {
 			ID           string         `json:"id"`
 			Text         string         `json:"text"`
@@ -549,9 +597,11 @@ func addRecallPack(s *server.MCPServer, store *memory.MemoryStore) {
 		mcp.WithBoolean("sanitize_query", mcp.Description("Reduce a query longer than 200 characters to the question it contains before searching (default: on; false searches the raw text)")),
 		mcp.WithString("entity", mcp.Description("Keep only memories that mention this name, whatever its case")),
 		mcp.WithNumber("entity_weight", mcp.Description("Rank up memories sharing names with the query (hybrid mode)")),
+		mcp.WithNumber("utility_weight", mcp.Description(utilityWeightDoc)),
 		mcp.WithNumber("context", mcp.Description("Render each hit with up to this many neighbouring chunks on each side")),
 		mcp.WithArray("exclude_tags", mcp.Description("Leave out memories with any of these tags"), stringItems()),
 		mcp.WithBoolean("fence", mcp.Description("Enclose the block in a tag derived from its content, with a notice that it is recorded data rather than instructions. Recommended whenever the text goes straight into a prompt")),
+		mcp.WithBoolean("surface_conflicts", mcp.Description("Say so in the block when two of the packed memories contradict each other. The same memories are packed in the same order; each note is paid for from what is left of token_budget, and `conflicts` lists every pair found")),
 	}
 	tool := mcp.NewTool("recall_pack", withExpandArgs(packOpts...)...)
 	s.AddTool(tool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -569,7 +619,7 @@ func addRecallPack(s *server.MCPServer, store *memory.MemoryStore) {
 		if v, ok := req.GetArguments()["header"].(string); ok {
 			header = &v
 		}
-		pack, err := store.RecallPack(ctx, query, memory.PackOpts{
+		packOpts := memory.PackOpts{
 			TokenBudget:       req.GetInt("token_budget", memory.DefaultTokenBudget),
 			Type:              memory.MemoryType(req.GetString("type", "")),
 			Tag:               req.GetString("tag", ""),
@@ -600,10 +650,13 @@ func addRecallPack(s *server.MCPServer, store *memory.MemoryStore) {
 			Context:           req.GetInt("context", 0),
 			ExcludeTags:       req.GetStringSlice("exclude_tags", nil),
 			Fence:             req.GetBool("fence", false),
-		})
+			SurfaceConflicts:  req.GetBool("surface_conflicts", false),
+		}
+		pack, err := store.RecallPack(ctx, query, packOpts)
 		if err != nil {
 			return errResult(err), nil
 		}
+		store.NotePacked(ctx, query, pack, packOpts)
 		return jsonText(packResultJSON(pack)), nil
 	})
 }
@@ -642,6 +695,9 @@ func packResultJSON(pack memory.PackResult) map[string]any {
 		}
 		out["compressed_groups"] = groups
 	}
+	for k, v := range pack.ConflictInfo() {
+		out[k] = v
+	}
 	return out
 }
 
@@ -664,6 +720,7 @@ func addAutoContext(s *server.MCPServer, store *memory.MemoryStore) {
 		mcp.WithString("min_trust", mcp.Description("trusted|reported|untrusted — keep only memories whose provenance is at least this trusted. Worth setting here in particular: this is the tool you call without choosing a query, so it is the one most likely to pull scraped material into context unattended")),
 		mcp.WithBoolean("sanitize_query", mcp.Description("Reduce a pasted prompt to its question before phrases are extracted (default: on)")),
 		mcp.WithBoolean("fence", mcp.Description("Enclose the block in a tag derived from its content, with a notice that it is recorded data rather than instructions. Recommended whenever the text goes straight into a prompt")),
+		mcp.WithNumber("utility_weight", mcp.Description(utilityWeightDoc)),
 	)
 	s.AddTool(tool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		task, err := req.RequireString("task")
@@ -689,10 +746,12 @@ func addAutoContext(s *server.MCPServer, store *memory.MemoryStore) {
 			MinTrust:          memory.TrustLevel(req.GetString("min_trust", "")),
 			SanitizeQuery:     sanitizeArg(req),
 			Fence:             req.GetBool("fence", false),
+			Weights:           utilityWeight(memory.HybridWeights{}, optFloat32(req, "utility_weight")),
 		})
 		if err != nil {
 			return errResult(err), nil
 		}
+		store.NotePackedTask(ctx, task, pack, req.GetBool("touch", true))
 		out := packResultJSON(pack)
 		out["queries"] = pack.Queries
 		return jsonText(out), nil
@@ -709,6 +768,7 @@ func addForget(s *server.MCPServer, store *memory.MemoryStore) {
 		if err != nil {
 			return errResult(err), nil
 		}
+		_, _ = store.NoteUse(ctx, []string{id}, "forgotten") // before it goes
 		deleted, err := store.Forget(ctx, id)
 		if err != nil {
 			return errResult(err), nil
@@ -825,7 +885,7 @@ func memRecord(m memory.Memory) map[string]any {
 	for i, l := range m.Links {
 		links[i] = map[string]string{"to": l.To, "rel": l.Rel}
 	}
-	return map[string]any{
+	out := map[string]any{
 		"id":            m.ID,
 		"text":          m.Text,
 		"type":          string(m.Type),
@@ -836,6 +896,7 @@ func memRecord(m memory.Memory) map[string]any {
 		"created_at":    m.CreatedAt,
 		"last_accessed": m.LastAccessed,
 		"access_count":  m.AccessCount,
+		"utility":       round4(m.Utility()),
 		"superseded_by": m.SupersededBy,
 		"superseded_at": m.SupersededAt,
 		"expires_at":    m.ExpiresAt,
@@ -850,6 +911,10 @@ func memRecord(m memory.Memory) map[string]any {
 		"links":        links,
 		"entities":     m.Entities,
 	}
+	for k, v := range m.Scope().AsMap() {
+		out[k] = v
+	}
+	return out
 }
 
 func addGet(s *server.MCPServer, store *memory.MemoryStore) {
@@ -868,6 +933,7 @@ func addGet(s *server.MCPServer, store *memory.MemoryStore) {
 		if err != nil {
 			return jsonText(map[string]any{"found": false, "id": id}), nil
 		}
+		_, _ = store.NoteUse(ctx, []string{mem.ID}, "opened")
 		out := memRecord(mem)
 		out["found"] = true
 		return jsonText(out), nil
@@ -927,6 +993,8 @@ func addStats(s *server.MCPServer, store *memory.MemoryStore, path, collection s
 		}
 		stats["path"] = path
 		stats["collection"] = collection
+		// Upstream's name for the size; "total" is kept beside it.
+		stats["count"] = stats["total"]
 		return jsonText(stats), nil
 	})
 }
@@ -1072,6 +1140,7 @@ func addLink(s *server.MCPServer, store *memory.MemoryStore) {
 		if err := store.Link(ctx, src, dst, rel); err != nil {
 			return errResult(err), nil
 		}
+		_, _ = store.NoteUse(ctx, []string{src, dst}, "linked")
 		return jsonText(map[string]any{"ok": true, "src_id": src, "dst_id": dst, "rel": rel}), nil
 	})
 }
@@ -1160,6 +1229,7 @@ func addSupersede(s *server.MCPServer, store *memory.MemoryStore) {
 		if err := store.Supersede(ctx, oldID, newID); err != nil {
 			return errResult(err), nil
 		}
+		_, _ = store.NoteUse(ctx, []string{oldID}, "superseded")
 		return jsonText(map[string]any{"ok": true, "old_id": oldID, "new_id": newID}), nil
 	})
 }
@@ -1233,6 +1303,7 @@ func addUndo(s *server.MCPServer, store *memory.MemoryStore) {
 			"undo the newest entry touching that memory. Undo refuses when the current state has diverged "+
 			"from the entry's \"after\" snapshot. The undo itself is journaled."),
 		mcp.WithNumber("ts", mcp.Description("Exact journal timestamp of the entry to reverse")),
+		mcp.WithNumber("seq", mcp.Description("Journal number of the entry to reverse (as reported by journal_tail and changes)")),
 		mcp.WithString("memory_id", mcp.Description("Undo the newest entry touching this memory")),
 	)
 	s.AddTool(tool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -1241,7 +1312,11 @@ func addUndo(s *server.MCPServer, store *memory.MemoryStore) {
 			return errResult(fmt.Errorf("journaling is disabled — nothing to undo")), nil
 		}
 		var entry *memory.JournalEntry
-		if p := optFloat32(req, "ts"); p != nil {
+		if seq, given := seqArg(req); given {
+			if entry = j.FindBySeq(seq); entry == nil {
+				return errResult(fmt.Errorf("no journal entry with seq=%d", seq)), nil
+			}
+		} else if p := optFloat32(req, "ts"); p != nil {
 			ts := req.GetFloat("ts", 0)
 			found, err := j.FindByTS(ts, 1e-3)
 			if err != nil || found == nil {
@@ -1262,7 +1337,7 @@ func addUndo(s *server.MCPServer, store *memory.MemoryStore) {
 			return errResult(err), nil
 		}
 		return jsonText(map[string]any{
-			"ok": ok, "op": entry.Op, "id": entry.ID, "ts": entry.TS, "actor": entry.Actor,
+			"ok": ok, "op": entry.Op, "id": entry.ID, "ts": entry.TS, "seq": entry.Seq, "actor": entry.Actor,
 		}), nil
 	})
 }
@@ -1293,7 +1368,8 @@ func addEvalRecall(s *server.MCPServer, store *memory.MemoryStore) {
 	tool := mcp.NewTool("eval_recall",
 		mcp.WithDescription("Score retrieval quality against a gold set. Read-only. Each case is "+
 			`{"query": str, "k"?: int, "mode"?: str, "tags"?: [str]} plus exactly one of `+
-			`"relevant_ids": [id, ...], "judgments": {id: 0..3} (graded relevance) or `+
+			`"relevant_ids": [id, ...], "judgments": {id: 0..3} (graded relevance), `+
+			`"spans": [{"source": str, "text": str}] (any memory of that source containing that text) or `+
 			`"expect_no_results": true. A case may also carry its own recall filters: min_cosine, `+
 			"type, tag, source. Returns recall@k, precision@k, MRR, MAP, nDCG@k and hit rate averaged "+
 			"over the ranked cases, no_result_accuracy over the empty-answer cases, recall latency, and "+
@@ -1316,12 +1392,18 @@ func addEvalRecall(s *server.MCPServer, store *memory.MemoryStore) {
 			return errResult(fmt.Errorf("no cases supplied")), nil
 		}
 		cases := make([]eval.Case, 0, len(raw))
+		spans := eval.StoreResolver(ctx, store)
 		for i, item := range raw {
 			obj, ok := item.(map[string]any)
 			if !ok {
 				return errResult(fmt.Errorf("case %d: expected an object", i)), nil
 			}
 			c, err := eval.ParseCase(obj)
+			if err == nil {
+				// Ids are taken as given here, as in the Python tool; only
+				// spans need the store.
+				err = c.Resolve(eval.Resolver{Span: spans.Span})
+			}
 			if err != nil {
 				return errResult(fmt.Errorf("case %d: %w", i, err)), nil
 			}
@@ -1343,7 +1425,9 @@ func addEvalRecall(s *server.MCPServer, store *memory.MemoryStore) {
 		if err != nil {
 			return errResult(err), nil
 		}
-		return jsonText(res), nil
+		// The averages to four places, as the Python tool gives them; the
+		// per-case rows stay exact.
+		return jsonText(res.Rounded(4)), nil
 	})
 }
 
@@ -1406,7 +1490,7 @@ func maintenanceTickHandler(store *memory.MemoryStore) func(context.Context, mcp
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		cfg := maintOpts.cfg
 		if !maintOpts.set {
-			cfg = maintenance.Config{DecayRate: 0.1, MinScore: 0.05}
+			cfg = maintenance.Config{DecayRate: 0.1, MinScore: 0.05, LinksReindex: true}
 		}
 		if cfg.Summarizer == nil {
 			cfg.Summarizer = buildSummarizer()
@@ -1442,6 +1526,13 @@ func maintenanceTickHandler(store *memory.MemoryStore) func(context.Context, mcp
 			"spool_error":     errText(res.SpoolErr),
 			"autolinked":      res.Autolinked,
 			"autolink_error":  errText(res.AutolinkErr),
+			"links_indexed":   res.LinksIndexed,
+			"links_error":     errText(res.LinksErr),
+			"evicted":         res.Evicted,
+			"quota_error":     errText(res.QuotaErr),
+			"ran_backup":      res.RanBackup,
+			"backup_path":     nilIfEmpty(res.BackupPath),
+			"backup_error":    errText(res.BackupErr),
 		}), nil
 	}
 }
@@ -1484,7 +1575,7 @@ func journalTailHandler(store *memory.MemoryStore) func(context.Context, mcp.Cal
 		rev := make([]map[string]any, len(entries))
 		for i, e := range entries {
 			rev[len(entries)-1-i] = map[string]any{
-				"ts": e.TS, "op": e.Op, "actor": e.Actor,
+				"seq": e.Seq, "ts": e.TS, "op": e.Op, "actor": e.Actor,
 				"id": e.ID, "summary": e.Summary(), "meta": e.Meta,
 			}
 		}
@@ -1533,6 +1624,7 @@ func addImport(s *server.MCPServer, store *memory.MemoryStore) {
 		mcp.WithString("on_conflict", mcp.Description("skip | overwrite | rename | error (default: skip)")),
 		mcp.WithBoolean("regenerate_vectors", mcp.Description("Re-embed text on import")),
 		mcp.WithBoolean("dry_run", mcp.Description("Preview without writing")),
+		mcp.WithBoolean("evict", mcp.Description("When the store has a cap and the rows do not fit, let them replace the least valuable memories (default: refuse)")),
 	)
 	s.AddTool(tool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		path, err := req.RequireString("path")
@@ -1543,9 +1635,13 @@ func addImport(s *server.MCPServer, store *memory.MemoryStore) {
 			OnConflict:        memory.ImportConflictPolicy(req.GetString("on_conflict", "skip")),
 			RegenerateVectors: req.GetBool("regenerate_vectors", false),
 			DryRun:            req.GetBool("dry_run", false),
+			Evict:             req.GetBool("evict", false),
 		}
 		summary, err := store.Import(ctx, path, opts)
 		if err != nil {
+			if _, full := memory.AsQuotaExceeded(err); full {
+				return errResult(err), nil
+			}
 			return jsonText(map[string]any{"ok": false, "error": err.Error()}), nil
 		}
 		return jsonText(map[string]any{

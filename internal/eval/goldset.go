@@ -21,6 +21,12 @@ func LoadGoldset(path string) ([]Case, error) {
 // not resolve is an error, not a silent zero score: a typo would otherwise
 // look like a ranking regression.
 func LoadGoldsetResolved(path string, resolve func(id string) (string, error)) ([]Case, error) {
+	return LoadGoldsetWith(path, Resolver{ID: resolve})
+}
+
+// LoadGoldsetWith is LoadGoldset with every case resolved against a store:
+// id prefixes completed and spans looked up (see Case.Resolve).
+func LoadGoldsetWith(path string, resolver Resolver) ([]Case, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -40,8 +46,8 @@ func LoadGoldsetResolved(path string, resolve func(id string) (string, error)) (
 			return nil, fmt.Errorf("%s:%d: expected a JSON object", path, i+1)
 		}
 		c, err := ParseCase(obj)
-		if err == nil && resolve != nil {
-			err = c.resolveIDs(resolve)
+		if err == nil {
+			err = c.Resolve(resolver)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("%s:%d: %w", path, i+1, err)
@@ -92,7 +98,7 @@ func ParseCase(obj map[string]any) (Case, error) {
 		return c, err
 	}
 
-	ids, judgments := obj["relevant_ids"], obj["judgments"]
+	ids, judgments, spans := obj["relevant_ids"], obj["judgments"], obj["spans"]
 	if v, present := obj["expect_no_results"]; present {
 		b, ok := v.(bool)
 		if !ok {
@@ -107,6 +113,9 @@ func ParseCase(obj map[string]any) (Case, error) {
 	if judgments != nil {
 		given = append(given, "judgments")
 	}
+	if spans != nil {
+		given = append(given, "spans")
+	}
 	if c.ExpectNoResults {
 		given = append(given, "expect_no_results")
 	}
@@ -118,6 +127,10 @@ func ParseCase(obj map[string]any) (Case, error) {
 	switch {
 	case judgments != nil:
 		if c.Judgments, err = parseJudgments(judgments); err != nil {
+			return c, err
+		}
+	case spans != nil:
+		if c.Spans, err = parseSpans(spans); err != nil {
 			return c, err
 		}
 	case !c.ExpectNoResults:

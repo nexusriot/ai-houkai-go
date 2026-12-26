@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/nexusriot/ai-houkai-go/internal/memory"
+	"github.com/nexusriot/ai-houkai-go/internal/sidecar"
 	"github.com/nexusriot/ai-houkai-go/internal/spool"
 	"github.com/nexusriot/ai-houkai-go/internal/vector"
 )
@@ -275,10 +276,47 @@ func TestCollectionsCopyCarriesTheSidecars(t *testing.T) {
 	if len(ledgers) != 2 || len(records) != 2 {
 		t.Errorf("ledgers %v, embedder records %v; want both collections", ledgers, records)
 	}
+	// What only the registry of sidecars knows about: the entity registry,
+	// the wake-up snapshot, the run history.
+	key, shared := sidecar.StoreKey(path, "dst"), sidecar.SharedKey(path, "dst")
+	extra := []string{"entities." + key + ".json", "wakeup." + key + ".md", "maintenance_state." + shared + ".json"}
+	for _, name := range extra {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := run("delete", "dst", "-y"); err != nil {
 		t.Fatal(err)
 	}
 	if records, _ = filepath.Glob(filepath.Join(dir, "embedder.*.json")); len(records) != 1 {
 		t.Errorf("records after delete = %v", records)
+	}
+	for _, name := range extra {
+		if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
+			t.Errorf("%s of the deleted collection is still there", name)
+		}
+	}
+	if left := sidecar.Inventory(path, []string{"dst"}); len(left) != 0 {
+		for _, f := range left {
+			if f.Collection != "" {
+				t.Errorf("%s was left beside the store", f.Name)
+			}
+		}
+	}
+	if ledgers, _ = filepath.Glob(filepath.Join(dir, "sources.*")); len(ledgers) != 1 {
+		t.Errorf("ledgers after delete = %v, want the source collection's only", ledgers)
+	}
+}
+
+// Port of upstream test_cli_import_names_a_missing_file_before_asking. The
+// command is run without -y and without a store: it must fail on the path
+// before it asks anything or opens anything.
+func TestImportNamesAMissingFileBeforeAsking(t *testing.T) {
+	cmd := newImportCmd()
+	cmd.SetArgs([]string{filepath.Join(t.TempDir(), "absent.ahkai")})
+	cmd.SilenceUsage, cmd.SilenceErrors = true, true
+	err := cmd.ExecuteContext(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "no such file") {
+		t.Fatalf("err = %v, want one naming the missing file", err)
 	}
 }

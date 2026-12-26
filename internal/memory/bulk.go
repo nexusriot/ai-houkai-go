@@ -58,6 +58,11 @@ func (s *MemoryStore) forgetRows(ctx context.Context, mems []Memory) (int, error
 	for i, m := range mems {
 		ids[i] = m.ID
 	}
+	ctx, done, err := s.whole(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer done()
 	if err := s.backend.Delete(ctx, ids); err != nil {
 		return 0, err
 	}
@@ -109,6 +114,11 @@ func (s *MemoryStore) SupersedeMany(ctx context.Context, oldIDs []string, newID 
 	// Several metadata writes: once begun, a disconnect must not leave the
 	// links and markers half-written.
 	ctx = context.WithoutCancel(ctx)
+	ctx, done, err := s.whole(ctx)
+	if err != nil {
+		return err
+	}
+	defer done()
 	next, err := s.GetByID(ctx, newID)
 	if err != nil {
 		return fmt.Errorf("new_id %q: %w", newID, err)
@@ -228,12 +238,23 @@ func (s *MemoryStore) TrashMany(ctx context.Context, ids []string) ([]string, er
 // trashRows is TrashMany for rows just read; detach parks them as no longer
 // part of their source, so restoring one is not undone by the next ingest.
 func (s *MemoryStore) trashRows(ctx context.Context, mems []Memory, detach bool) ([]string, error) {
+	return s.trashRowsAs(ctx, mems, detach, "trash")
+}
+
+// trashRowsAs is trashRows with the actor the journal gives for the deletion.
+func (s *MemoryStore) trashRowsAs(ctx context.Context, mems []Memory, detach bool, actor string) ([]string, error) {
 	if len(mems) == 0 {
 		return nil, nil
 	}
 	if err := s.refuseIfReadOnly(); err != nil {
 		return nil, err
 	}
+	// Before the trash lock, as everywhere: the write lock comes first.
+	ctx, done, err := s.whole(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	entries := make([]TrashEntry, len(mems))
 	ids := make([]string, len(mems))
 	gone := map[string]bool{}
@@ -261,7 +282,7 @@ func (s *MemoryStore) trashRows(ctx context.Context, mems []Memory, detach bool)
 	if err != nil {
 		return nil, err
 	}
-	defer s.AsActor("trash")()
+	defer s.AsActor(actor)()
 	_, err = s.forgetRows(ctx, mems)
 	return ids, err
 }

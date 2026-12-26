@@ -173,6 +173,9 @@ func newStateAtCmd() *cobra.Command {
 					Source:       m.Source,
 					CreatedAt:    m.CreatedAt,
 					SupersededBy: m.SupersededBy,
+					ValidFrom:    m.ValidFrom,
+					ValidUntil:   m.ValidUntil,
+					OwnerID:      m.OwnerID, AgentID: m.AgentID, SessionID: m.SessionID,
 				}
 			}
 			PrintRows(cmd.OutOrStdout(), rows, fmtFromCtx(cmd.Context()))
@@ -209,7 +212,8 @@ func newGetAtCmd() *cobra.Command {
 }
 
 func newMetricsCmd() *cobra.Command {
-	return &cobra.Command{
+	var prom bool
+	cmd := &cobra.Command{
 		Use:   "metrics",
 		Short: "Show runtime op counters and recall latency for this process",
 		Long: "Metrics are per-process and in-memory: a fresh CLI invocation starts from " +
@@ -220,9 +224,16 @@ func newMetricsCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if prom {
+				return printPrometheus(cmd, m)
+			}
 			return printJSON(m)
 		},
 	}
+	cmd.Flags().BoolVar(&prom, "prometheus", false, "Emit the Prometheus text format")
+	// The output is JSON already; the flag is upstream's, kept so its scripts run.
+	cmd.Flags().Bool("json", false, "Emit raw JSON (the default)")
+	return cmd
 }
 
 // newJournalUndoLastCmd reverses the most recent journaled mutation.

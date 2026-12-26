@@ -57,7 +57,7 @@ const (
 	TranscriptMaxImportance = 0.6
 	maxSourceChars          = 4096
 	ingestActor             = "ingest"
-	defaultIngestBatch      = 128
+	defaultIngestBatch      = 256
 )
 
 // IngestResult reports one ingest.
@@ -184,7 +184,13 @@ func DeleteLedger(storePath, collection string) error {
 }
 
 func ledgerFiles(storePath, collection string) ([]string, error) {
-	files, err := os.ReadDir(LedgerDir(storePath, collection))
+	return ledgerFilesIn(LedgerDir(storePath, collection))
+}
+
+// ledgerFilesIn lists the manifests kept in dir itself: those of a scope are
+// in a directory of their own beneath it.
+func ledgerFilesIn(dir string) ([]string, error) {
+	files, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -194,7 +200,7 @@ func ledgerFiles(storePath, collection string) ([]string, error) {
 	var out []string
 	for _, f := range files {
 		if strings.HasSuffix(f.Name(), ".json") {
-			out = append(out, filepath.Join(LedgerDir(storePath, collection), f.Name()))
+			out = append(out, filepath.Join(dir, f.Name()))
 		}
 	}
 	return out, nil
@@ -250,7 +256,7 @@ func checkSource(source string) error {
 
 func (s *MemoryStore) manifestPath(source string) string {
 	sum := sha256.Sum256([]byte(source))
-	return filepath.Join(LedgerDir(s.cfg.Path, s.cfg.Collection), hex.EncodeToString(sum[:])[:24]+".json")
+	return filepath.Join(s.ledgerDir(), hex.EncodeToString(sum[:])[:24]+".json")
 }
 
 func lockPath(manifestPath string) string { return strings.TrimSuffix(manifestPath, ".json") + ".lock" }
@@ -263,7 +269,7 @@ type IngestCommon struct {
 	OnStale  string // default StaleTrash
 	// RestoreMissing files chunks again that the store has removed on its own.
 	RestoreMissing bool
-	BatchSize      int // default 128
+	BatchSize      int // default 256
 	DryRun         bool
 	// MaxChunks, when set, stops after that many new chunks with
 	// Complete=false; repeat the call to continue.
@@ -404,7 +410,7 @@ func (s *MemoryStore) SourceStatusOf(source string) (*SourceStatus, error) {
 // recently ingested first. It reads the ledger only, so counts are as of each
 // source's last ingest.
 func (s *MemoryStore) ListSources(prefix string) ([]SourceStatus, error) {
-	files, err := ledgerFiles(s.cfg.Path, s.cfg.Collection)
+	files, err := ledgerFilesIn(s.ledgerDir())
 	if err != nil {
 		return nil, err
 	}
@@ -700,6 +706,19 @@ func (s *MemoryStore) runIngest(ctx context.Context, path string, job ingestJob)
 	if err := s.refuseIfReadOnly(); err != nil {
 		return none, err
 	}
+	// A source does not evict its own chunks to file the rest of them.
+	chunkIDs := make([]string, 0, len(rows))
+	for id := range rows {
+		chunkIDs = append(chunkIDs, id)
+	}
+	n := len(todo)
+	if job.MaxChunks != nil {
+		n = min(*job.MaxChunks, n)
+	}
+	roomy, err := s.RoomFor(ctx, n, chunkIDs)
+	if err != nil {
+		return none, err
+	}
 
 	filed := filedAs{job.typ, job.trust, job.Classify}
 	m := &manifest{V: 1, Source: job.source, State: stateInProgress, SourceHash: job.sourceHash,
@@ -727,7 +746,7 @@ func (s *MemoryStore) runIngest(ctx context.Context, path string, job ingestJob)
 				return none, err
 			}
 		}
-		if err := s.addBuilt(ctx, mems, job.vectorsOf(mems)); err != nil {
+		if err := s.addBuilt(roomy, mems, job.vectorsOf(mems)); err != nil {
 			return none, err
 		}
 		for n, i := range batch {

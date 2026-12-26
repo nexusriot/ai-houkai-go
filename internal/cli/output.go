@@ -70,6 +70,13 @@ type MemRow struct {
 	Source       string   `json:"source"`
 	CreatedAt    float64  `json:"created_at"`
 	SupersededBy string   `json:"superseded_by"`
+	// When the memory was true in the world; 0 is an open end.
+	ValidFrom  float64 `json:"valid_from"`
+	ValidUntil float64 `json:"valid_until"`
+	// Whose it is; a level that is not set is left out.
+	OwnerID   string `json:"owner_id,omitempty"`
+	AgentID   string `json:"agent_id,omitempty"`
+	SessionID string `json:"session_id,omitempty"`
 }
 
 // oneLine keeps a memory of several lines in its own TSV row.

@@ -28,6 +28,9 @@ import (
 
 type manifest struct {
 	MCPTools          []string `json:"mcp_tools"`
+	MCPResources      []string `json:"mcp_resources"`
+	MCPTemplates      []string `json:"mcp_resource_templates"`
+	MCPPrompts        []string `json:"mcp_prompts"`
 	HTTPRoutes        []string `json:"http_routes"`
 	RecallKnobs       []string `json:"recall_knobs"`
 	RecallExpandKnobs []string `json:"recall_expand_knobs"`

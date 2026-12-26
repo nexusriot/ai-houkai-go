@@ -66,6 +66,19 @@ func TestOpenAIEmbedderSendsAuthAndModel(t *testing.T) {
 	}
 }
 
+// Most services give their address with the /v1 already in it (upstream
+// embed.py: base_url.removesuffix('/v1')); a trailing slash is no part of it.
+func TestOpenAIBaseURLMayCarryTheVersion(t *testing.T) {
+	srv := fakeOpenAIServer(t, "Bearer test-key", "m")
+	defer srv.Close()
+	for _, base := range []string{srv.URL, srv.URL + "/", srv.URL + "/v1", srv.URL + "/v1/"} {
+		vecs, err := NewOpenAICompatible("test-key", "m", base).Embed(context.Background(), []string{"hello"})
+		if err != nil || len(vecs) != 1 {
+			t.Errorf("base %q: %v, %v", base, vecs, err)
+		}
+	}
+}
+
 func TestDigitalOceanEmbedder(t *testing.T) {
 	// Use a stand-in server but verify the constructor wires the right model
 	// + auth shape that DO expects.

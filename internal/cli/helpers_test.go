@@ -13,26 +13,26 @@ func TestHealthDecayScore(t *testing.T) {
 	now := float64(time.Now().Unix())
 
 	// Zero elapsed days: score == importance when no frequency term.
-	if got := healthDecayScore(1.0, now, 0.1, 0, 0); math.Abs(float64(got)-1.0) > 1e-4 {
+	if got := healthDecayScore(1.0, now, 0.1, 0, 0, 0.5, 0); math.Abs(float64(got)-1.0) > 1e-4 {
 		t.Errorf("fresh score = %v, want ~1.0", got)
 	}
 
 	// Ten days at rate 0.1 -> importance * e^-1.
 	tenDaysAgo := now - 10*86400
 	want := math.Exp(-1.0)
-	if got := healthDecayScore(1.0, tenDaysAgo, 0.1, 0, 0); math.Abs(float64(got)-want) > 1e-3 {
+	if got := healthDecayScore(1.0, tenDaysAgo, 0.1, 0, 0, 0.5, 0); math.Abs(float64(got)-want) > 1e-3 {
 		t.Errorf("decayed score = %v, want ~%v", got, want)
 	}
 
 	// Future timestamp clamps elapsed days to 0 (no boost above importance).
 	future := now + 5*86400
-	if got := healthDecayScore(0.8, future, 0.1, 0, 0); math.Abs(float64(got)-0.8) > 1e-4 {
+	if got := healthDecayScore(0.8, future, 0.1, 0, 0, 0.5, 0); math.Abs(float64(got)-0.8) > 1e-4 {
 		t.Errorf("future score = %v, want ~0.8 (days clamped to 0)", got)
 	}
 
 	// Frequency reinforcement raises the score: base * (1 + w*ln(1+count)).
-	base := healthDecayScore(0.5, tenDaysAgo, 0.1, 0, 0)
-	boosted := healthDecayScore(0.5, tenDaysAgo, 0.1, 4, 0.3)
+	base := healthDecayScore(0.5, tenDaysAgo, 0.1, 0, 0, 0.5, 0)
+	boosted := healthDecayScore(0.5, tenDaysAgo, 0.1, 4, 0.3, 0.5, 0)
 	if boosted <= base {
 		t.Errorf("frequency weight should raise score: base=%v boosted=%v", base, boosted)
 	}
@@ -42,7 +42,7 @@ func TestHealthDecayScore(t *testing.T) {
 	}
 
 	// Negative access_count is clamped to 0, so no boost is applied.
-	if got := healthDecayScore(0.5, tenDaysAgo, 0.1, -3, 0.3); math.Abs(float64(got)-float64(base)) > 1e-4 {
+	if got := healthDecayScore(0.5, tenDaysAgo, 0.1, -3, 0.3, 0.5, 0); math.Abs(float64(got)-float64(base)) > 1e-4 {
 		t.Errorf("negative access_count should clamp: got %v want %v", got, base)
 	}
 }
@@ -84,7 +84,7 @@ func TestComputeHealth(t *testing.T) {
 			Links: []memory.Link{{To: "y", Rel: "related"}, {To: "z", Rel: "related"}}},
 	}
 
-	h := computeHealth(active, 30, 0.1, 0.05, []string{"procedural"}, 0)
+	h := computeHealth(active, 30, 0.1, 0.05, []string{"procedural"}, 0, 0)
 
 	// at_risk: only the low-importance episodic scores below 0.05; the
 	// procedural is protected even if it dipped.
@@ -141,7 +141,7 @@ func TestComputeHealth(t *testing.T) {
 }
 
 func TestComputeHealthEmpty(t *testing.T) {
-	h := computeHealth(nil, 30, 0.1, 0.05, nil, 0)
+	h := computeHealth(nil, 30, 0.1, 0.05, nil, 0, 0)
 	if got := h["link_density"].(float64); got != 0 {
 		t.Errorf("empty link_density = %v, want 0", got)
 	}

@@ -24,6 +24,9 @@ func typed[T any](onErr map[string]any, fn func(context.Context, T) (any, error)
 			out, err = fn(ctx, args)
 		}
 		if err != nil {
+			if _, full := memory.AsQuotaExceeded(err); full {
+				return errResult(err), nil // the same on every tool that writes
+			}
 			res := map[string]any{"error": err.Error()}
 			for k, v := range onErr {
 				res[k] = v
@@ -229,18 +232,24 @@ func addSourceTools(s *server.MCPServer, store *memory.MemoryStore) {
 // addLinkPlanTools registers linking by shared names, in two steps.
 func addLinkPlanTools(s *server.MCPServer, store *memory.MemoryStore) {
 	type suggestArgs struct {
-		MaxLinks     *int `json:"max_links"`
-		MaxPerMemory *int `json:"max_per_memory"`
+		MaxLinks     *int   `json:"max_links"`
+		MaxPerMemory *int   `json:"max_per_memory"`
+		Basis        string `json:"basis"`
+		MinCount     *int   `json:"min_count"`
 	}
 	s.AddTool(mcp.NewTool("suggest_links",
 		mcp.WithDescription("Propose links between memories that mention the same names; writes nothing. "+
 			"Review the plan, drop what does not belong together, and pass the rest to apply_links. An "+
-			"empty plan usually means no entities are recorded."),
+			"empty plan usually means no entities are recorded. basis=\"corecall\" proposes instead from "+
+			"use: pairs that recalls returned together at least min_count times. Empty unless the store "+
+			"counts that (corecall = true in the config file, or AI_HOUKAI_CORECALL=1)."),
 		mcp.WithNumber("max_links", mcp.Description("Most links to propose")),
 		mcp.WithNumber("max_per_memory", mcp.Description("Most links for one memory")),
+		mcp.WithString("basis", mcp.Description("entities (default) | corecall")),
+		mcp.WithNumber("min_count", mcp.Description("With basis=corecall: times seen together (default: 3)")),
 	), typed(map[string]any{"links": []any{}}, func(ctx context.Context, a suggestArgs) (any, error) {
-		return store.PlanAutolinks(ctx, or(a.MaxLinks, memory.AutolinkMaxLinks),
-			or(a.MaxPerMemory, memory.AutolinkMaxPerMemory))
+		return store.SuggestLinks(ctx, a.Basis, or(a.MinCount, memory.CorecallMinCount),
+			or(a.MaxLinks, memory.AutolinkMaxLinks), or(a.MaxPerMemory, memory.AutolinkMaxPerMemory))
 	}))
 
 	type applyArgs struct {
@@ -254,7 +263,7 @@ func addLinkPlanTools(s *server.MCPServer, store *memory.MemoryStore) {
 		mcp.WithObject("plan", mcp.Required(), mcp.Description("The plan, possibly with links removed")),
 		mcp.WithBoolean("force", mcp.Description("Apply although the store changed")),
 	), typed(map[string]any{"applied": 0}, func(ctx context.Context, a applyArgs) (any, error) {
-		applied, skipped, err := store.ApplyAutolinks(ctx, a.Plan, a.Force)
+		applied, skipped, err := store.ApplyLinkPlan(ctx, a.Plan, a.Force)
 		return map[string]any{"applied": applied, "skipped": skipped}, err
 	}))
 }

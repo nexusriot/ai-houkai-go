@@ -2,7 +2,6 @@ package decay
 
 import (
 	"context"
-	"math"
 	"time"
 
 	"github.com/nexusriot/ai-houkai-go/internal/memory"
@@ -22,6 +21,13 @@ type Engine struct {
 	// match the recency-only behaviour. With it enabled the score can exceed
 	// importance; MinScore is interpreted against the reinforced value.
 	FrequencyWeight float32
+
+	// UtilityWeight is how strongly feedback on a memory counts (see
+	// MemoryStore.Feedback): the score is multiplied by
+	// 1 + UtilityWeight × (2 × utility − 1), though never by less than 0.1 —
+	// more for a memory that helped, less for one that did not. 0 (the
+	// default) ignores feedback. Set it on the Engine New returns.
+	UtilityWeight float32
 }
 
 // Storable is the subset of MemoryStore the Engine needs.
@@ -65,17 +71,8 @@ func New(store Storable, decayRate, minScore float32, protectTypes []memory.Memo
 }
 
 func (e *Engine) scoreAt(m memory.Memory, now time.Time) float32 {
-	lastAccess := time.Unix(int64(m.LastAccessed), 0)
-	days := float32(now.Sub(lastAccess).Hours() / 24)
-	base := m.Importance * float32(math.Exp(float64(-e.DecayRate*days)))
-	if e.FrequencyWeight != 0 {
-		count := m.AccessCount
-		if count < 0 {
-			count = 0
-		}
-		base *= 1 + e.FrequencyWeight*float32(math.Log1p(float64(count)))
-	}
-	return base
+	// One formula for pruning and for what a full store evicts first.
+	return memory.DecayScore(m, now, e.DecayRate, e.FrequencyWeight, e.UtilityWeight)
 }
 
 // Prune removes memories below MinScore (unless protected). Returns pruned IDs.

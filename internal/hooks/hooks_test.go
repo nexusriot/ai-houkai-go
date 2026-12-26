@@ -417,6 +417,7 @@ func TestBadArgumentsAreAnsweredWithNothing(t *testing.T) {
 func TestAPanicIsLogged(t *testing.T) {
 	e := newEnv(t)
 	spawnDrain = func(string, string) error { panic("ouch") }
+	e.say(1, "message")
 	e.quiet("session-end")
 	if !strings.Contains(e.log(), "panic: ouch") {
 		t.Fatalf("log: %s", e.log())

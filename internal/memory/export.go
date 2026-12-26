@@ -10,14 +10,19 @@
 package memory
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"time"
+
+	"github.com/nexusriot/ai-houkai-go/internal/encrypt"
+	"github.com/nexusriot/ai-houkai-go/internal/vector"
 )
 
 // ExportSummary is the result of MemoryStore.Export.
@@ -26,6 +31,11 @@ type ExportSummary struct {
 	Count   int     `json:"count"`
 	Bytes   int64   `json:"bytes"`
 	Elapsed float64 `json:"elapsed"`
+	// Encrypted: sealed with the store's key; only a store opened with that
+	// key, or an import given it, reads the archive.
+	Encrypted bool `json:"-"`
+	// vectors: every row written came with its vector.
+	vectors bool
 }
 
 // ExportOpts customises an export.
@@ -35,18 +45,44 @@ type ExportOpts struct {
 	Types             []MemoryType
 	Tags              []string
 	Since             float64 // unix seconds; 0 = no filter
+	// Encrypt: nil seals the archive when the store has a key; false writes
+	// it plain all the same; true insists, and fails without a key.
+	Encrypt *bool
 }
 
 // Export streams the collection to a gzipped JSONL .ahkai file at path.
 func (s *MemoryStore) Export(ctx context.Context, path string, opts ExportOpts) (ExportSummary, error) {
-	s.recordCall("export")
-	t0 := time.Now()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return ExportSummary{}, err
+	cipher := s.cipher
+	if opts.Encrypt != nil && !*opts.Encrypt {
+		cipher = nil
 	}
-
+	if opts.Encrypt != nil && *opts.Encrypt && cipher == nil {
+		return ExportSummary{}, encrypt.KeyErrorf("export(encrypt=True) needs a store opened with an encryption key")
+	}
+	s.recordCall("export")
 	items, err := s.backend.All(ctx)
 	if err != nil {
+		return ExportSummary{}, err
+	}
+	summary, err := writeArchive(path, items, s.cfg.Collection, s.cfg.EmbeddingModel, opts, cipher)
+	if err != nil {
+		return ExportSummary{}, err
+	}
+	meta := map[string]any{"path": path, "count": summary.Count, "bytes": summary.Bytes}
+	if cipher != nil {
+		meta["encrypted"] = true
+	}
+	s.journalEntry("export", "", nil, nil, meta)
+	return summary, nil
+}
+
+// writeArchive is what Export does to the file, for the rows of any
+// collection and without a journal entry: a backup writes one archive for
+// each collection of the store.
+func writeArchive(path string, items []vector.Item, collection, model string, opts ExportOpts,
+	cipher *encrypt.Cipher) (ExportSummary, error) {
+	t0 := time.Now()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return ExportSummary{}, err
 	}
 
@@ -137,8 +173,8 @@ func (s *MemoryStore) Export(ctx context.Context, path string, opts ExportOpts) 
 		"version":     1,
 		"exported_at": float64(t0.UnixNano()) / 1e9,
 		"source": map[string]any{
-			"collection":      s.cfg.Collection,
-			"embedding_model": s.cfg.EmbeddingModel,
+			"collection":      collection,
+			"embedding_model": model,
 			"embedding_dim":   dim,
 			"count":           len(kept),
 		},
@@ -165,12 +201,19 @@ func (s *MemoryStore) Export(ctx context.Context, path string, opts ExportOpts) 
 		_ = os.Remove(tmp)
 		return ExportSummary{}, err
 	}
-	gw := gzip.NewWriter(f)
+	// To be sealed, the archive is first written where no disk sees it plain.
+	var packed bytes.Buffer
+	var raw io.Writer = f
+	if cipher != nil {
+		raw = &packed
+	}
+	gw := gzip.NewWriter(raw)
 
 	enc := json.NewEncoder(gw)
 	if err := enc.Encode(header); err != nil {
 		return fail(err)
 	}
+	vectors := opts.IncludeVectors
 	for _, k := range kept {
 		m := mems[k]
 		row := map[string]any{
@@ -180,6 +223,8 @@ func (s *MemoryStore) Export(ctx context.Context, path string, opts ExportOpts) 
 		}
 		if opts.IncludeVectors && len(embs[k]) > 0 {
 			row["vector"] = embs[k]
+		} else {
+			vectors = false
 		}
 		if err := enc.Encode(row); err != nil {
 			return fail(err)
@@ -187,6 +232,11 @@ func (s *MemoryStore) Export(ctx context.Context, path string, opts ExportOpts) 
 	}
 	if err := gw.Close(); err != nil {
 		return fail(err)
+	}
+	if cipher != nil {
+		if err := cipher.EncryptFile(&packed, f); err != nil {
+			return fail(err)
+		}
 	}
 	if err := f.Sync(); err != nil {
 		return fail(err)
@@ -206,14 +256,13 @@ func (s *MemoryStore) Export(ctx context.Context, path string, opts ExportOpts) 
 	if st != nil {
 		size = st.Size()
 	}
-	s.journalEntry("export", "", nil, nil, map[string]any{
-		"path": path, "count": len(kept), "bytes": size,
-	})
 	return ExportSummary{
-		Path:    path,
-		Count:   len(kept),
-		Bytes:   size,
-		Elapsed: time.Since(t0).Seconds(),
+		Path:      path,
+		Count:     len(kept),
+		Bytes:     size,
+		Elapsed:   time.Since(t0).Seconds(),
+		Encrypted: cipher != nil,
+		vectors:   vectors,
 	}, nil
 }
 
@@ -230,6 +279,9 @@ type ExportHeader struct {
 // number of memory rows behind it. Does not modify any store.
 func PeekExportHeader(path string) (ExportHeader, int, error) {
 	var hdr ExportHeader
+	if encrypt.IsEncryptedArchive(path) {
+		return hdr, 0, encrypt.Errorf("%s: an encrypted ai-houkai archive; its header is sealed", path)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return hdr, 0, err

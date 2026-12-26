@@ -15,6 +15,7 @@ import (
 	"sort"
 
 	"github.com/nexusriot/ai-houkai-go/internal/memory"
+	"github.com/nexusriot/ai-houkai-go/internal/sidecar"
 	"github.com/spf13/cobra"
 )
 
@@ -120,11 +121,32 @@ func newCollectionsDeleteCmd() *cobra.Command {
 			}
 			path := cfgFromCtx(cmd.Context()).StorePath
 			memory.DeleteEmbedderRecord(path, name)
+			if err := memory.DeleteLinkIndexRecord(path, name); err != nil {
+				return err
+			}
 			if err := memory.DeleteLedger(path, name); err != nil {
 				return err
 			}
 			if err := os.Remove(memory.AutolinksPath(path, name)); err != nil && !os.IsNotExist(err) {
 				return err
+			}
+			if err := os.Remove(memory.CorecallPath(path, name)); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			if err := os.Remove(memory.RecallsPath(path, name)); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			// And whatever else is kept beside the store for this collection
+			// alone (entities, wake-up snapshot, run history, its locks): the
+			// registry of such files is what knows, so a kind added there is
+			// removed here without this command hearing of it.
+			for _, f := range sidecar.Inventory(path, []string{name}) {
+				if f.Collection == "" {
+					continue
+				}
+				if err := os.Remove(f.Path); err != nil && !os.IsNotExist(err) {
+					return err
+				}
 			}
 			fmt.Printf("Deleted collection %q (%d memories).\n", name, count)
 			return nil
@@ -203,7 +225,7 @@ DST is created if missing; existing DST ids are overwritten.`,
 			if err := memory.CopyLedger(path, src, dst, id); err != nil {
 				return err
 			}
-			for _, locate := range []func(string, string) string{memory.AutolinksPath, memory.EntityRegistryPath} {
+			for _, locate := range []func(string, string) string{memory.AutolinksPath, memory.CorecallPath, memory.EntityRegistryPath} {
 				if err := copyIfMissing(locate(path, src), locate(path, dst)); err != nil {
 					return err
 				}

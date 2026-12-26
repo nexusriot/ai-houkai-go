@@ -25,6 +25,36 @@ type scoredCand struct {
 func round4(f float32) float64 { return math.Round(float64(f)*1e4) / 1e4 }
 func round6(f float32) float64 { return math.Round(float64(f)*1e6) / 1e6 }
 
+// The shape of the graph spread when the weights leave it unset.
+const (
+	DefaultGraphDamping = 0.85
+	DefaultGraphIters   = 1
+)
+
+// graphShape fills in the defaults. 0.85 is taken as the decimal, not as the
+// nearest float32, so the spread matches the Python port's digit for digit.
+func graphShape(damping float32, iters int) (float64, int) {
+	d := float64(damping)
+	if damping == 0 || damping == DefaultGraphDamping {
+		d = DefaultGraphDamping
+	}
+	if iters == 0 {
+		iters = DefaultGraphIters
+	}
+	return d, iters
+}
+
+// validateGraphShape refuses a spread that cannot be run, in Python's words.
+func (w HybridWeights) validateGraphShape() error {
+	if !(w.GraphDamping >= 0 && w.GraphDamping <= 1) {
+		return validationErrorf("HybridWeights: graph_damping must be between 0 and 1")
+	}
+	if w.GraphIters < 0 || w.GraphIters > 50 {
+		return validationErrorf("HybridWeights: graph_iters must be a whole number from 1 to 50")
+	}
+	return nil
+}
+
 // graphSpread runs personalised-PageRank-lite over the links *within* the
 // candidate pool. It seeds activation from each candidate's (min-max
 // normalised) base relevance and spreads it across intra-pool link edges,
@@ -33,7 +63,11 @@ func round6(f float32) float64 { return math.Round(float64(f)*1e6) / 1e6 }
 // pool has no internal edges (letting the caller skip the graph term).
 // Restricting the walk to the pool keeps it O(pool·links) with no full-store
 // scan. Neighbours are visited in sorted order so the result is deterministic.
-func graphSpread(mems []Memory, seeds []float32) map[string]float32 {
+//
+// damping is the share of a memory's activation handed on at each of iters
+// steps; a zero in either means the default (see graphShape).
+func graphSpread(mems []Memory, seeds []float32, damping float32, iters int) map[string]float32 {
+	damping64, iters := graphShape(damping, iters)
 	n := len(mems)
 	if n == 0 || len(seeds) != n {
 		return nil
@@ -97,23 +131,21 @@ func graphSpread(mems []Memory, seeds []float32) map[string]float32 {
 		adj[i] = nb
 	}
 
-	const damping = 0.5
-	const iters = 3
 	activation := make([]float64, n)
 	copy(activation, seed)
 	for it := 0; it < iters; it++ {
 		nxt := make([]float64, n)
 		for i := range nxt {
-			nxt[i] = (1.0 - damping) * seed[i]
+			nxt[i] = (1.0 - damping64) * seed[i]
 		}
 		for i := 0; i < n; i++ {
 			deg := len(adj[i])
 			if deg == 0 {
 				// Isolated node: keep its own mass (restart to itself).
-				nxt[i] += damping * activation[i]
+				nxt[i] += damping64 * activation[i]
 				continue
 			}
-			share := damping * activation[i] / float64(deg)
+			share := damping64 * activation[i] / float64(deg)
 			for _, j := range adj[i] {
 				nxt[j] += share
 			}
@@ -283,7 +315,7 @@ func (s *MemoryStore) scoreWeighted(query string, cands []cand, bm25 []float32, 
 			mems[i] = sc.mem
 			seeds[i] = sc.score
 		}
-		if spread := graphSpread(mems, seeds); spread != nil {
+		if spread := graphSpread(mems, seeds, w.GraphDamping, w.GraphIters); spread != nil {
 			for i := range out {
 				g := spread[out[i].mem.ID]
 				out[i].score += w.Graph * g
@@ -315,6 +347,10 @@ func (s *MemoryStore) scoreWeighted(query string, cands []cand, bm25 []float32, 
 				e["score"] = round4(out[i].score)
 			}
 		}
+	}
+
+	if w.Utility > 0 {
+		applyUtility(out, w.Utility, expl)
 	}
 
 	sort.SliceStable(out, func(i, j int) bool { return out[i].score > out[j].score })
@@ -368,7 +404,7 @@ func (s *MemoryStore) scoreRRF(query string, cands []cand, bm25 []float32, w Hyb
 			mems[i] = r.mem
 			seeds[i] = r.cosine
 		}
-		if spread := graphSpread(mems, seeds); spread != nil {
+		if spread := graphSpread(mems, seeds, w.GraphDamping, w.GraphIters); spread != nil {
 			anyGraph := false
 			for i := range rows {
 				rows[i].graph = spread[rows[i].mem.ID]
@@ -418,6 +454,14 @@ func (s *MemoryStore) scoreRRF(query string, cands []cand, bm25 []float32, w Hyb
 		}
 		ranks[sig.name] = r
 	}
+	var rated map[string][2]int
+	if w.Utility > 0 {
+		mems := make([]Memory, n)
+		for i, r := range rows {
+			mems[i] = r.mem
+		}
+		rated = utilityRanks(mems)
+	}
 	pw := w.PolarityWeight
 	out := make([]scoredCand, 0, n)
 	for i, row := range rows {
@@ -430,6 +474,11 @@ func (s *MemoryStore) scoreRRF(query string, cands []cand, bm25 []float32, w Hyb
 			part := sig.wt / float32(rrfK+ranks[sig.name][i])
 			score += part
 			contrib[sig.name] = map[string]any{"rank": ranks[sig.name][i], "contribution": round6(part)}
+		}
+		if r, ok := rated[row.mem.ID]; ok {
+			part := float32(r[0]) * w.Utility / float32(rrfK+r[1])
+			score += part
+			contrib["utility"] = map[string]any{"rank": r[1], "contribution": round6(part)}
 		}
 		score += pw * float32(row.mem.Polarity) / float32(rrfK+1)
 		if expl != nil {

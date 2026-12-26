@@ -16,25 +16,36 @@ import (
 // had no Go port at all — so the graph damping, the lexical weight and the MMR
 // defaults were all tuned by intuition. This is the ruler, in both ports,
 // reading the same gold-set format.
-func newEvalCmd() *cobra.Command {
+func newEvalCmd() *cobra.Command { return newEvalRunCmd("eval <goldset.jsonl>") }
+
+// `houkai eval GOLDSET` was there before `eval` had other commands, so it
+// stays, and `houkai eval run GOLDSET` is the same thing under its own name.
+func init() {
+	registerSubcommand("eval", func() *cobra.Command { return newEvalRunCmd("run <goldset.jsonl>") })
+}
+
+func newEvalRunCmd(use string) *cobra.Command {
 	var k int
 	var mode, fusion string
-	var graph, entityWeight, diversity, dedup, minCosine float32
+	var graph, entityWeight, utilityWeight, diversity, dedup, minCosine float32
 	var expandRerank, perCase bool
+	var byTag bool
 	var tag, checkBaseline, writeBaseline string
 	var tolerance float64
 
 	cmd := &cobra.Command{
-		Use:   "eval <goldset.jsonl>",
+		Use:   use,
 		Short: "Score retrieval quality against a gold set",
 		Long: "Reports recall@k, precision@k, MRR, MAP, nDCG@k, hit rate, no-result accuracy\nand latency over a JSONL gold set:\n\n" +
 			`  {"query": "how do we deploy", "relevant_ids": ["<uuid>"]}` + "\n" +
 			`  {"query": "test isolation", "relevant_ids": ["<id>", "<id>"], "k": 3}` + "\n" +
 			`  {"query": "deploy", "judgments": {"<id>": 3, "<id>": 1}, "tags": ["dev"]}` + "\n" +
 			`  {"query": "pizza topping", "expect_no_results": true, "min_cosine": 0.35}` + "\n\n" +
-			"Each case has exactly one of relevant_ids, judgments (graded 0..3) or\n" +
-			"expect_no_results, and may filter by min_cosine, type, tag or source. Ids\n" +
-			"accept unique prefixes as well as full UUIDs.\n\n" +
+			`  {"query": "retry policy", "spans": [{"source": "docs/api.md", "text": "five attempts"}]}` + "\n\n" +
+			"Each case has exactly one of relevant_ids, judgments (graded 0..3), spans\n" +
+			"(any memory of that source containing that text, so the set survives\n" +
+			"rechunking) or expect_no_results, and may filter by min_cosine, type, tag or\n" +
+			"source. Ids accept unique prefixes as well as full UUIDs.\n\n" +
 			"Recall runs read-only, so evaluating never perturbs access-count or recency.\n" +
 			"Pass ranking flags to A/B a config: --mode hybrid --fusion rrf --graph 0.15",
 		Args: cobra.ExactArgs(1),
@@ -48,13 +59,7 @@ func newEvalCmd() *cobra.Command {
 				return fmt.Errorf("--tolerance must be >= 0 — got %g", tolerance)
 			}
 			store := storeFromCtx(cmd.Context())
-			cases, err := eval.LoadGoldsetResolved(args[0], func(id string) (string, error) {
-				if len(id) == 36 { // already a full UUID
-					return id, nil
-				}
-				mem, err := store.GetByID(cmd.Context(), id)
-				return mem.ID, err
-			})
+			cases, err := eval.LoadGoldsetWith(args[0], eval.StoreResolver(cmd.Context(), store))
 			if err != nil {
 				return err
 			}
@@ -79,6 +84,9 @@ func newEvalCmd() *cobra.Command {
 			if cmd.Flags().Changed("entity-weight") {
 				opts.Recall.Entity = &entityWeight
 			}
+			if cmd.Flags().Changed("utility-weight") {
+				opts.Recall.Utility = &utilityWeight
+			}
 			if cmd.Flags().Changed("diversity") {
 				opts.Recall.Diversity = &diversity
 			}
@@ -93,6 +101,13 @@ func newEvalCmd() *cobra.Command {
 				cases, opts)
 			if err != nil {
 				return err
+			}
+
+			var kinds map[string]eval.TagMetrics
+			if byTag {
+				if kinds, err = eval.MetricsByTag(cases, res, nil); err != nil {
+					return err
+				}
 			}
 
 			config := evalConfigName(opts, tag)
@@ -120,12 +135,16 @@ func newEvalCmd() *cobra.Command {
 			if fmtFromCtx(cmd.Context()) == FormatJSON {
 				out := evalReport{Result: res, Config: evalConfig{
 					Mode: mode, Fusion: fusion, Graph: opts.Recall.Graph,
-					EntityWeight: opts.Recall.Entity, Diversity: opts.Recall.Diversity,
+					EntityWeight: opts.Recall.Entity, UtilityWeight: opts.Recall.Utility,
+					Diversity:      opts.Recall.Diversity,
 					DedupThreshold: opts.Recall.DedupThreshold,
 					MinCosine:      opts.Recall.MinCosine, ExpandRerank: expandRerank,
 				}}
 				if checkBaseline != "" {
 					out.BaselineFailures = &failures
+				}
+				if byTag {
+					out.ByTag = &kinds
 				}
 				if err := printJSON(out); err != nil {
 					return err
@@ -150,6 +169,23 @@ func newEvalCmd() *cobra.Command {
 			for _, name := range []string{"p50", "p95"} {
 				if ms, ok := res.LatencyMS[name]; ok {
 					fmt.Printf("  latency %s   %.1f ms\n", name, ms)
+				}
+			}
+			if byTag {
+				shown := func(v *float64) string {
+					if v == nil {
+						return "—"
+					}
+					return fmt.Sprintf("%.3f", *v)
+				}
+				fmt.Println("\nBy tag")
+				fmt.Printf("  %-20s %5s  %10s %9s %6s %7s %9s\n", "tag", "cases",
+					"hit rate@"+ks, "recall@"+ks, "MRR", "nDCG@"+ks, "no-result")
+				for _, name := range eval.Tags(cases) {
+					m := kinds[name]
+					fmt.Printf("  %-20s %5d  %10s %9s %6s %7s %9s\n", truncate(name, 20), m.N,
+						shown(m.HitRateAtK), shown(m.RecallAtK), shown(m.MRR), shown(m.NDCGAtK),
+						shown(m.NoResultAccuracy))
 				}
 			}
 			if perCase {
@@ -184,6 +220,7 @@ func newEvalCmd() *cobra.Command {
 	cmd.Flags().StringVar(&fusion, "fusion", "weighted", "weighted | rrf")
 	cmd.Flags().Float32Var(&graph, "graph", 0, "Graph-proximity weight (hybrid only)")
 	cmd.Flags().Float32Var(&entityWeight, "entity-weight", 0, "Shared-name weight (hybrid only)")
+	cmd.Flags().Float32Var(&utilityWeight, "utility-weight", 0, "Feedback weight (hybrid only)")
 	cmd.Flags().Float32Var(&diversity, "diversity", 0, "MMR λ in [0,1]")
 	cmd.Flags().Float32Var(&dedup, "dedup", 0, "Drop near-duplicates above this cosine")
 	cmd.Flags().Float32Var(&minCosine, "min-cosine", 0, "Absolute relevance floor")
@@ -191,6 +228,8 @@ func newEvalCmd() *cobra.Command {
 		"Merge graph-expanded nodes into the pool before top-k")
 	cmd.Flags().BoolVar(&perCase, "per-case", false, "Show a row per query")
 	cmd.Flags().StringVar(&tag, "tag", "", "Evaluate only the cases carrying this tag")
+	cmd.Flags().BoolVar(&byTag, "by-tag", false,
+		"Also report the metrics over the cases of each tag, to see which kind of question the ranking is weak at")
 	cmd.Flags().StringVar(&checkBaseline, "check-baseline", "",
 		"Exit 1 if a gated metric fell below this baseline file")
 	cmd.Flags().Float64Var(&tolerance, "tolerance", eval.DefaultTolerance,
@@ -204,8 +243,9 @@ func newEvalCmd() *cobra.Command {
 // to, without which numbers from two A/B runs cannot be told apart.
 type evalReport struct {
 	eval.Result
-	BaselineFailures *[]string  `json:"baseline_failures,omitempty"`
-	Config           evalConfig `json:"config"`
+	BaselineFailures *[]string                   `json:"baseline_failures,omitempty"`
+	ByTag            *map[string]eval.TagMetrics `json:"by_tag,omitempty"`
+	Config           evalConfig                  `json:"config"`
 }
 
 type evalConfig struct {
@@ -213,6 +253,7 @@ type evalConfig struct {
 	Fusion         string   `json:"fusion"`
 	Graph          *float32 `json:"graph"`
 	EntityWeight   *float32 `json:"entity_weight"`
+	UtilityWeight  *float32 `json:"utility_weight"`
 	Diversity      *float32 `json:"diversity"`
 	DedupThreshold *float32 `json:"dedup_threshold"`
 	MinCosine      *float32 `json:"min_cosine"`
@@ -234,7 +275,7 @@ func evalConfigName(o eval.Options, tag string) string {
 		name  string
 		value *float32
 	}{
-		{"graph", o.Recall.Graph}, {"entity", o.Recall.Entity},
+		{"graph", o.Recall.Graph}, {"entity", o.Recall.Entity}, {"utility", o.Recall.Utility},
 		{"diversity", o.Recall.Diversity}, {"dedup", o.Recall.DedupThreshold},
 		{"min_cosine", o.Recall.MinCosine},
 	} {

@@ -8,13 +8,13 @@ import (
 	"math"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/nexusriot/ai-houkai-go/internal/decay"
+	"github.com/nexusriot/ai-houkai-go/internal/encrypt"
 	"github.com/nexusriot/ai-houkai-go/internal/memory"
 	reflectpkg "github.com/nexusriot/ai-houkai-go/internal/reflect"
 	"github.com/nexusriot/ai-houkai-go/internal/timeparse"
@@ -30,6 +30,7 @@ func newRememberCmd() *cobra.Command {
 	var ttlSeconds float64
 	var pinned, idempotent bool
 	var trust string
+	var valid validity
 
 	cmd := &cobra.Command{
 		Use:   "remember <text>",
@@ -88,6 +89,10 @@ func newRememberCmd() *cobra.Command {
 			if cmd.Flags().Changed("ttl") {
 				opts.TTLSeconds = &ttlSeconds
 			}
+			var err error
+			if opts.ValidFrom, opts.ValidUntil, err = valid.moments(); err != nil {
+				return err
+			}
 			m, stored, conflicts, err := store.Remember(cmd.Context(), text, opts)
 			if err != nil {
 				if ce, ok := err.(*memory.ConflictError); ok {
@@ -99,6 +104,7 @@ func newRememberCmd() *cobra.Command {
 				fmt.Printf("not stored: %d conflict(s)\n", len(conflicts))
 				return nil
 			}
+			store.NoteWrite(cmd.Context(), []string{m.ID})
 			fmt.Printf("stored %s (importance %.2f)\n", m.ID, m.Importance)
 			return nil
 		},
@@ -113,6 +119,8 @@ func newRememberCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&stdin, "stdin", false, "Read the memory text from stdin")
 	cmd.Flags().BoolVar(&autoImportance, "auto-importance", false,
 		"Score importance heuristically from the text (also: default_importance = \"auto\" in config.toml)")
+	valid.flags(cmd, "When this became true in the world (ISO date, epoch, or '7d' ago)",
+		"When this stopped being true; see `recall --as-of`")
 	cmd.Flags().Float64Var(&ttlSeconds, "ttl", 0, "Time-to-live in seconds; the memory expires (and is hidden from recall) after this")
 	cmd.Flags().BoolVar(&pinned, "pin", false,
 		"Standing instruction: always offered to `pack --include-pinned`, never pruned by decay")
@@ -125,7 +133,7 @@ func newRememberCmd() *cobra.Command {
 
 func newRecallCmd() *cobra.Command {
 	var k int
-	var tag, memType, mode, source, since, until, minTrust, entity string
+	var tag, memType, mode, source, since, until, minTrust, entity, asOf string
 	var minImp float32
 	var inclSup, inclExp, sanitizeQuery bool
 
@@ -143,6 +151,10 @@ func newRecallCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			asOfTS, err := asOfMoment(asOf)
+			if err != nil {
+				return err
+			}
 			opts := memory.RecallOpts{
 				Type:              memory.MemoryType(memType),
 				Tag:               tag,
@@ -157,11 +169,13 @@ func newRecallCmd() *cobra.Command {
 				MinTrust:          memory.TrustLevel(minTrust),
 				SanitizeQuery:     sanitizeQuery,
 				Entity:            entity,
+				AsOf:              asOfTS,
 			}
 			results, err := store.Recall(cmd.Context(), args[0], k, opts)
 			if err != nil {
 				return err
 			}
+			store.NoteRecalled(cmd.Context(), args[0], results, opts)
 			rows := make([]MemRow, len(results))
 			for i, r := range results {
 				rows[i] = MemRow{
@@ -174,6 +188,9 @@ func newRecallCmd() *cobra.Command {
 					Source:       r.Source,
 					CreatedAt:    r.CreatedAt,
 					SupersededBy: r.SupersededBy,
+					ValidFrom:    r.ValidFrom,
+					ValidUntil:   r.ValidUntil,
+					OwnerID:      r.OwnerID, AgentID: r.AgentID, SessionID: r.SessionID,
 				}
 			}
 			PrintRows(os.Stdout, rows, fmtFromCtx(cmd.Context()))
@@ -192,6 +209,8 @@ func newRecallCmd() *cobra.Command {
 	cmd.Flags().StringVar(&source, "source", "", "Filter by exact provenance string")
 	cmd.Flags().StringVar(&since, "since", "", "Only memories created at/after (ISO date, epoch, or '7d')")
 	cmd.Flags().StringVar(&until, "until", "", "Only memories created at/before (ISO date, epoch, or '7d')")
+	cmd.Flags().StringVar(&asOf, "as-of", "",
+		"Only memories that were true at this moment, by their validity window (ISO date, epoch, or '7d' ago)")
 	cmd.Flags().BoolVar(&sanitizeQuery, "sanitize-query", false,
 		"Reduce a pasted prompt to the question it contains before searching")
 	cmd.Flags().StringVar(&entity, "entity", "", "Only memories that mention this name")
@@ -260,6 +279,9 @@ func newListCmd() *cobra.Command {
 					Source:       m.Source,
 					CreatedAt:    m.CreatedAt,
 					SupersededBy: m.SupersededBy,
+					ValidFrom:    m.ValidFrom,
+					ValidUntil:   m.ValidUntil,
+					OwnerID:      m.OwnerID, AgentID: m.AgentID, SessionID: m.SessionID,
 				}
 			}
 			PrintRows(os.Stdout, rows, fmtFromCtx(cmd.Context()))
@@ -297,7 +319,8 @@ func newShowCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			b, _ := json.MarshalIndent(m, "", "  ")
+			_, _ = store.NoteUse(cmd.Context(), []string{m.ID}, "opened")
+			b, _ := json.MarshalIndent(shownMemory{m, round4(m.Utility())}, "", "  ")
 			fmt.Println(string(b))
 			return nil
 		},
@@ -331,6 +354,7 @@ func newForgetCmd() *cobra.Command {
 					return err
 				}
 			}
+			_, _ = store.NoteUse(cmd.Context(), ids, "forgotten") // before they go
 			deleted, err := store.ForgetMany(cmd.Context(), ids)
 			if err != nil {
 				return err
@@ -380,16 +404,22 @@ func newNukeCmd() *cobra.Command {
 }
 
 func newEditCmd() *cobra.Command {
+	var valid validity
 	cmd := &cobra.Command{
 		Use:   "edit <id>",
 		Short: "Edit a memory's fields (type/importance/tags/source/polarity + text) in $EDITOR",
-		Args:  cobra.ExactArgs(1),
+		Long: "Open a memory in $EDITOR; the text is re-embedded if it changes.\n\n" +
+			"With --valid-from / --valid-until, set those and leave the editor closed.",
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			store := storeFromCtx(cmd.Context())
 			cfg := cfgFromCtx(cmd.Context())
 			m, err := store.GetByID(cmd.Context(), args[0])
 			if err != nil {
 				return err
+			}
+			if valid.given() {
+				return editValidity(cmd, m.ID, &valid)
 			}
 
 			// Present a YAML-ish front-matter block: editable fields above a
@@ -503,6 +533,9 @@ func newEditCmd() *cobra.Command {
 			return nil
 		},
 	}
+	valid.flags(cmd, "Set when this became true (ISO date, epoch, or '7d' ago; 0 = always). "+
+		"With this or --valid-until, nothing else is edited",
+		"Set when this stopped being true (0 = never)")
 	return cmd
 }
 
@@ -606,7 +639,11 @@ func newLinkCmd() *cobra.Command {
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			store := storeFromCtx(cmd.Context())
-			return store.Link(cmd.Context(), args[0], args[1], rel)
+			if err := store.Link(cmd.Context(), args[0], args[1], rel); err != nil {
+				return err
+			}
+			_, _ = store.NoteUse(cmd.Context(), args[:2], "linked")
+			return nil
 		},
 	}
 	cmd.Flags().StringVar(&rel, "rel", "related", "Relation type")
@@ -656,6 +693,9 @@ func newNeighborsCmd() *cobra.Command {
 					Importance: r.Importance,
 					Source:     r.Source,
 					CreatedAt:  r.CreatedAt,
+					ValidFrom:  r.ValidFrom,
+					ValidUntil: r.ValidUntil,
+					OwnerID:    r.OwnerID, AgentID: r.AgentID, SessionID: r.SessionID,
 				}
 			}
 			PrintRows(os.Stdout, rows, fmtFromCtx(cmd.Context()))
@@ -770,7 +810,11 @@ func newSupersedeCmd() *cobra.Command {
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			store := storeFromCtx(cmd.Context())
-			return store.Supersede(cmd.Context(), args[0], args[1])
+			if err := store.Supersede(cmd.Context(), args[0], args[1]); err != nil {
+				return err
+			}
+			_, _ = store.NoteUse(cmd.Context(), args[:1], "superseded")
+			return nil
 		},
 	}
 }
@@ -781,6 +825,11 @@ func newRestoreCmd() *cobra.Command {
 		Short: "Undo a supersede on a memory",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if strings.Contains(args[0], memory.BackupSuffix) {
+				cmd.SilenceErrors = true
+				fmt.Fprintf(cmd.ErrOrStderr(), "To restore a backup: houkai backup restore %s\n", args[0])
+				return exitError{code: 2}
+			}
 			store := storeFromCtx(cmd.Context())
 			restored, err := store.Restore(cmd.Context(), args[0])
 			if err != nil {
@@ -798,7 +847,7 @@ func newRestoreCmd() *cobra.Command {
 
 func newPruneCmd() *cobra.Command {
 	var apply, yes bool
-	var decayRate, minScore, frequencyWeight float32
+	var decayRate, minScore, frequencyWeight, utilityWeight float32
 	var protectTypes []string
 	cmd := &cobra.Command{
 		Use:   "prune",
@@ -829,7 +878,11 @@ than untouched ones of equal importance and age. Memories whose type is in
 			for i, t := range protect {
 				protectMT[i] = memory.MemoryType(t)
 			}
+			if !cmd.Flags().Changed("utility-weight") {
+				utilityWeight = set.UtilityWeight
+			}
 			engine := decay.New(store, decayRate, minScore, protectMT, frequencyWeight)
+			engine.UtilityWeight = utilityWeight
 			candidates, err := engine.Prune(cmd.Context(), true) // preview first
 			if err != nil {
 				return err
@@ -869,6 +922,8 @@ than untouched ones of equal importance and age. Memories whose type is in
 		"Memory types never pruned regardless of score (repeatable; default from [maintenance.decay])")
 	cmd.Flags().Float32Var(&frequencyWeight, "frequency-weight", 0.0,
 		"Reinforcement: how strongly recall count resists decay (0 = off; default from [maintenance.decay])")
+	cmd.Flags().Float32Var(&utilityWeight, "utility-weight", 0.0,
+		"How much feedback on a memory counts (0 = off; default from [maintenance.decay])")
 	return cmd
 }
 
@@ -1002,10 +1057,10 @@ func newReflectCmd() *cobra.Command {
 
 func newExportCmd() *cobra.Command {
 	var memType, tag string
-	var includeSuperseded, noVectors bool
+	var includeSuperseded, noVectors, plain bool
 	cmd := &cobra.Command{
 		Use:   "export <path>",
-		Short: "Export memories to a portable .ahkai file (gzipped JSONL)",
+		Short: "Export memories to a portable .ahkai file (gzipped JSONL), sealed with the store's encryption key if it has one",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			store := storeFromCtx(cmd.Context())
@@ -1019,12 +1074,19 @@ func newExportCmd() *cobra.Command {
 			if tag != "" {
 				opts.Tags = []string{tag}
 			}
+			if plain {
+				opts.Encrypt = new(bool)
+			}
 			summary, err := store.Export(cmd.Context(), args[0], opts)
 			if err != nil {
 				return err
 			}
-			fmt.Printf("Exported %d memories → %s (%d bytes, %.2fs)\n",
-				summary.Count, summary.Path, summary.Bytes, summary.Elapsed)
+			sealed := ""
+			if summary.Encrypted {
+				sealed = ", encrypted"
+			}
+			fmt.Printf("Exported %d memories → %s (%d bytes, %.2fs%s)\n",
+				summary.Count, summary.Path, summary.Bytes, summary.Elapsed, sealed)
 			return nil
 		},
 	}
@@ -1032,18 +1094,23 @@ func newExportCmd() *cobra.Command {
 	cmd.Flags().StringVarP(&tag, "tag", "g", "", "Filter by tag")
 	cmd.Flags().BoolVar(&includeSuperseded, "include-superseded", false, "Include superseded memories")
 	cmd.Flags().BoolVar(&noVectors, "no-vectors", false, "Omit embeddings — smaller file")
+	cmd.Flags().BoolVar(&plain, "plain", false, "Do not encrypt, even though the store has a key")
 	return cmd
 }
 
 func newImportCmd() *cobra.Command {
-	var onConflict string
-	var regenerateVectors, dryRun, yes bool
+	var onConflict, keyFile string
+	var regenerateVectors, dryRun, yes, evict bool
 	cmd := &cobra.Command{
 		Use:   "import <path>",
 		Short: "Import memories from an .ahkai file",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			path := args[0]
+			// Before asking: there is nothing to confirm about a file that is not there.
+			if st, err := os.Stat(path); err != nil || st.IsDir() {
+				return fmt.Errorf("no such file: %s", path)
+			}
 			if !dryRun && !yes && !Confirm(fmt.Sprintf("Import from %s?", path)) {
 				fmt.Println("aborted")
 				return nil
@@ -1053,6 +1120,14 @@ func newImportCmd() *cobra.Command {
 				OnConflict:        memory.ImportConflictPolicy(onConflict),
 				RegenerateVectors: regenerateVectors,
 				DryRun:            dryRun,
+				Evict:             evict,
+			}
+			if keyFile != "" {
+				key, err := encrypt.ReadKeyFile(keyFile)
+				if err != nil {
+					return err
+				}
+				opts.Key = key
 			}
 			summary, err := store.Import(cmd.Context(), path, opts)
 			if err != nil {
@@ -1083,7 +1158,10 @@ func newImportCmd() *cobra.Command {
 	cmd.Flags().StringVar(&onConflict, "on-conflict", "skip", "skip | overwrite | rename | error")
 	cmd.Flags().BoolVar(&regenerateVectors, "regenerate-vectors", false, "Re-embed text on import")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview without writing")
+	cmd.Flags().StringVar(&keyFile, "key-file", "",
+		"File holding the key the archive was encrypted with, when it is not the store's")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Skip confirmation")
+	cmd.Flags().BoolVar(&evict, "evict", false, "Make room under the store's cap instead of refusing")
 	return cmd
 }
 
@@ -1094,6 +1172,16 @@ func newInfoCmd() *cobra.Command {
 		Short:       "Inspect an .ahkai file header without touching the store",
 		Args:        cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if encrypt.IsEncryptedArchive(args[0]) {
+				st, err := os.Stat(args[0])
+				if err != nil {
+					return err
+				}
+				fmt.Printf("%s: an encrypted ai-houkai archive (%s bytes). "+
+					"Its header is sealed; import it into a store opened with its key.\n",
+					args[0], grouped(st.Size()))
+				return nil
+			}
 			hdr, count, err := memory.PeekExportHeader(args[0])
 			if err != nil {
 				return err
@@ -1151,8 +1239,8 @@ func newJournalTailCmd() *cobra.Command {
 				e := entries[i]
 				secs := int64(e.TS)
 				ts := time.Unix(secs, 0).Format("2006-01-02 15:04:05")
-				fmt.Printf("%s  %-10s  %-10s  %s  (ts=%.6f)\n",
-					ts, e.Op, e.Actor, e.Summary(), e.TS)
+				fmt.Printf("%s  %-10s  %-10s  %s  (ts=%.6f%s)\n",
+					ts, e.Op, e.Actor, e.Summary(), e.TS, seqNote(e))
 			}
 			return nil
 		},
@@ -1197,26 +1285,23 @@ func newJournalShowCmd() *cobra.Command {
 
 func newJournalUndoCmd() *cobra.Command {
 	var yes bool
+	var seq int64
 	cmd := &cobra.Command{
-		Use:   "undo <ts>",
-		Short: "Reverse a single journal entry",
-		Args:  cobra.ExactArgs(1),
+		Use:   "undo [ts]",
+		Short: "Reverse a single journal entry, given by timestamp or by number",
+		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			ts, err := strconv.ParseFloat(args[0], 64)
-			if err != nil {
-				return fmt.Errorf("invalid ts: %w", err)
+			if (len(args) == 1) == cmd.Flags().Changed("seq") {
+				return fmt.Errorf("give either a timestamp or --seq")
 			}
 			store := storeFromCtx(cmd.Context())
 			j := store.Journal()
 			if j == nil {
 				return fmt.Errorf("journal disabled")
 			}
-			entry, err := j.FindByTS(ts, 0)
+			entry, err := journalEntryFor(j, args, seq)
 			if err != nil {
 				return err
-			}
-			if entry == nil {
-				return fmt.Errorf("no entry at ts=%v", ts)
 			}
 			short := entry.ID
 			if len(short) > 8 {
@@ -1239,46 +1324,8 @@ func newJournalUndoCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Skip confirmation")
+	cmd.Flags().Int64Var(&seq, "seq", 0, "Entry number to reverse")
 	return cmd
-}
-
-func newBackupCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "backup",
-		Short: "Copy the store directory to a timestamped backup",
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg := cfgFromCtx(cmd.Context())
-			ts := time.Now().Format("20060102T150405")
-			backupsDir := filepath.Join(filepath.Dir(cfg.StorePath), "backups")
-			dst := filepath.Join(backupsDir, ts)
-			if err := os.MkdirAll(backupsDir, 0o700); err != nil {
-				return err
-			}
-			if err := copyDir(cfg.StorePath, dst); err != nil {
-				return err
-			}
-			fmt.Printf("backed up to %s\n", dst)
-			return nil
-		},
-	}
-}
-
-func copyDir(src, dst string) error {
-	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, _ := filepath.Rel(src, path)
-		target := filepath.Join(dst, rel)
-		if info.IsDir() {
-			return os.MkdirAll(target, info.Mode())
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		return os.WriteFile(target, data, info.Mode())
-	})
 }
 
 func newStatsCmd() *cobra.Command {
@@ -1310,7 +1357,7 @@ func newStatsCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				data["health"] = computeHealth(active, staleDays, decayRate, dec.MinScore, dec.ProtectTypes, freqWeight)
+				data["health"] = computeHealth(active, staleDays, decayRate, dec.MinScore, dec.ProtectTypes, freqWeight, dec.UtilityWeight)
 			}
 
 			if fmtFromCtx(cmd.Context()) == FormatJSON {

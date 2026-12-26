@@ -17,11 +17,11 @@ import (
 // Serve is ListenAndServe that also files what client hooks queue.
 func (s *Server) Serve(ctx context.Context, host string, port int, cfg hooks.Config) error {
 	s.afterCall = func(ctx context.Context) {
-		if err := drain.KeepSnapshot(ctx, s.store, func() int { return cfg.WakeupTokenBudget }); err != nil {
+		if err := drain.KeepSnapshot(ctx, s.whole, func() int { return cfg.WakeupTokenBudget }); err != nil {
 			log.Printf("ai-houkai: could not refresh the wake-up snapshot: %v", err)
 		}
 	}
-	service := drain.Start(s.store, &s.storeMu, cfg.SpoolInterval, cfg.WakeupTokenBudget)
+	service := drain.Start(s.whole, &s.storeMu, cfg.SpoolInterval, cfg.WakeupTokenBudget)
 	defer service.Close()
 	return s.ListenAndServe(ctx, host, port)
 }
@@ -226,8 +226,12 @@ func (s *Server) suggestLinks(r *http.Request) (int, any, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	plan, err := s.store.PlanAutolinks(r.Context(), bodyInt(b, "max_links", memory.AutolinkMaxLinks),
-		bodyInt(b, "max_per_memory", memory.AutolinkMaxPerMemory))
+	basis := bodyStr(b, "basis", "entities")
+	if basis != "entities" && basis != "corecall" {
+		return 0, nil, errStatus(400, "basis: must be 'entities' or 'corecall'")
+	}
+	plan, err := s.store.SuggestLinks(r.Context(), basis, bodyInt(b, "min_count", memory.CorecallMinCount),
+		bodyInt(b, "max_links", memory.AutolinkMaxLinks), bodyInt(b, "max_per_memory", memory.AutolinkMaxPerMemory))
 	return 200, plan, err
 }
 
@@ -245,7 +249,7 @@ func (s *Server) applyLinks(r *http.Request) (int, any, error) {
 	if err := json.Unmarshal(data, &plan); err != nil {
 		return 0, nil, errStatus(400, "plan: %v", err)
 	}
-	applied, skipped, err := s.store.ApplyAutolinks(r.Context(), plan, bodyBool(b, "force"))
+	applied, skipped, err := s.store.ApplyLinkPlan(r.Context(), plan, bodyBool(b, "force"))
 	var stale *memory.StalePlanError
 	if errors.As(err, &stale) {
 		return 0, nil, errStatus(409, "%s", err.Error())
